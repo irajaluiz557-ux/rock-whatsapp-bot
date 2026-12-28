@@ -1,6 +1,1 @@
-{
-  "name":"rock-whatsapp-cloud", "version":"1.0.0","private":true,"type":"module",
-  "scripts":{"test":"node --test","build":"node --check public/app.js && node --check netlify/functions/admin.mjs && node --check netlify/functions/webhook.mjs && node --check netlify/functions/process-background.mjs"},
-  "engines":{"node":">=22"},
-  "dependencies":{"@netlify/blobs":"^10.0.0"}
-}
+{"name":"rock-flow-dashboard","version":"2.0.0","private":true,"type":"module","scripts":{"build":"node --check public/app.js && node --check railway/server.mjs","test":"node --test"},"engines":{"node":">=22"}}

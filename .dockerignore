@@ -1,0 +1,7 @@
+.git
+node_modules
+.netlify
+.env*
+*.ogg
+*.mp3
+*.mp4

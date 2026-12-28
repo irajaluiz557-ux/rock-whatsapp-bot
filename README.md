@@ -1,55 +1,43 @@
-# Rock Flow — WhatsApp Cloud
+# Rock Flow QR — Netlify + Railway
 
-Painel roxo para operar a oferta Rock sem deixar um computador ligado. Front-end estático, funções Netlify e armazenamento privado Netlify Blobs. A automação vem **desativada**.
+Painel web roxo hospedado no Netlify, com servidor Node/Chromium persistente no Railway. O fluxo usa o QR Code do WhatsApp Web (integração não oficial, sujeita a indisponibilidade e restrições de conta). Somente conversas privadas iniciadas pela frase configurada podem entrar no fluxo. Não realiza importação de contatos nem disparo em massa.
 
-## 1. Deploy
+## 1. Railway (motor)
 
-1. No Netlify, escolha **Add new project → Import an existing project → GitHub**.
-2. Selecione este repositório e confirme. O arquivo netlify.toml já define build e pasta public.
-3. Em **Project configuration → Environment variables**, crie as variáveis abaixo (contexto de produção, acessíveis às funções). Redeploy após alterar.
-4. Abra o site e entre usando a senha ADMIN_PASSWORD. O painel não é protegido pelo GitHub: a autenticação acontece no servidor.
+1. Em https://railway.com/new, selecione Deploy from GitHub Repo.
+2. Escolha irajaluiz557-ux/rock-whatsapp-bot, branch main. O Dockerfile na raiz é detectado automaticamente. Não altere a pasta base.
+3. Abra o serviço. Adicione um **Volume** com caminho de montagem `/data` antes de conectar o WhatsApp. Essa pasta preserva a sessão, leads, mídia e configurações. Mantenha apenas uma instância/replica e o serviço sempre ativo.
+4. Em Variables, crie apenas `ADMIN_PASSWORD`, com senha aleatória, exclusiva de pelo menos 16 caracteres. Guarde-a fora do GitHub. O Railway cria PORT e RAILWAY_VOLUME_MOUNT_PATH automaticamente.
+5. Em Settings → Networking/Public Networking, gere um domínio HTTPS `*.up.railway.app`. Aguarde o deploy ficar saudável. Se necessário, configure Healthcheck Path `/health`.
+6. Abra o painel em https://rockflow.netlify.app e entre com o domínio Railway completo e a senha configurada. O serviço Railway também serve o painel diretamente em seu próprio domínio.
 
-| Variável | Preenchimento |
-|---|---|
-| ADMIN_PASSWORD | Senha única, aleatória, com pelo menos 16 caracteres |
-| WORKER_SECRET | Segredo aleatório independente, pelo menos 32 caracteres |
-| WHATSAPP_TOKEN | Token de acesso da Meta para WhatsApp (produção: token autorizado e gerenciado) |
-| WHATSAPP_PHONE_ID | Phone Number ID da Meta, não é o telefone |
-| META_APP_SECRET | App Secret do aplicativo Meta |
-| META_VERIFY_TOKEN | Texto secreto criado por você para verificar webhook |
-| GRAPH_VERSION | Versão da Graph API habilitada no seu aplicativo, no formato vNN.N |
-| TELEGRAM_BOT_TOKEN | Opcional: token do seu bot no Telegram |
-| TELEGRAM_CHAT_ID | Opcional: identificador do chat onde você quer os alertas |
+**Custos:** Railway pode cobrar pelo funcionamento contínuo do Chromium e pelo volume. Verifique o plano e configure limite de despesas; não é uma hospedagem gratuita garantida. O QR não é uma API oficial da Meta.
 
-Nunca coloque credenciais, arquivos de áudio privados, mensagens reais de clientes ou chaves de pagamento no GitHub. O repositório pode ser privado ou público; recomendamos torná-lo privado. Os dados ficam no armazenamento do deploy. Proteja também o acesso à conta Netlify.
+## 2. Conectar / testar
 
-## 2. Conectar WhatsApp oficial
+1. Na aba Integrações, clique Conectar / gerar QR Code. Aguarde e escaneie em WhatsApp → Aparelhos conectados → Conectar aparelho.
+2. Em Editar fluxo, informe a chave Pix e envie seu áudio e vídeo autorizados (até 20 MB por arquivo). O áudio é convertido em OGG/Opus, e o ID gerado fica no formulário. Salve.
+3. Confira a frase de entrada: `Olá! Tenho interesse no pacote de +6.000 músicas de Rock por R$10. 🤘`.
+4. Clique Ativar bot. Envie a frase de outro número depois da conexão. Teste também uma mensagem comum: não deve disparar. A automação atende o texto, não confirma a origem no anúncio.
+5. Em caso de atendimento humano, clique Assumir no painel antes de responder. O bot tenta também detectar mensagens manuais, mas o botão é a garantia explícita. Em falha de envio ou reinício no meio de uma sequência, o lead fica Manual.
+6. Para concluir, confirme o Pix apenas após verificar o crédito na conta. O painel registra a venda, não entrega automaticamente.
 
-1. Em developers.facebook.com, crie/abra um aplicativo com WhatsApp Business Platform. Configure o número comercial e suas permissões. O QR do bot antigo **não** funciona nesta integração. Consulte a Meta sobre o suporte a coexistência com o WhatsApp Business App e a elegibilidade do seu número antes de migrar.
-2. Copie a URL exibida em Integrações do painel (https://seu-site.netlify.app/.netlify/functions/webhook).
-3. No webhook do app Meta, informe a URL e o mesmo META_VERIFY_TOKEN. Assine o campo messages e conecte o aplicativo à conta WhatsApp Business.
-4. Configure o fluxo e a chave Pix pelo painel. Use somente conteúdo e mídias que você tem autorização de comercializar.
-5. Em Editar fluxo, carregue áudio e vídeo. O painel envia arquivos até 4 MB para a Meta. Para arquivos maiores, utilize um ID de mídia já obtido pela API Meta ou uma URL HTTPS direta de mídia autorizada. IDs de mídia têm validade limitada; substitua se expirarem. Se não houver áudio ou vídeo, o fluxo usa a alternativa textual.
-6. Teste primeiro com um número autorizado de teste do Meta; envie a frase de entrada exata após ativar. Confirme que mensagens comuns, grupos e eventos antigos não iniciam atendimento.
-7. Ative o bot quando tudo estiver configurado. O fluxo aceita apenas o gatilho exato no primeiro contato e responde dentro da janela de atendimento do cliente; eventos recebidos com atraso superior a cinco minutos são ignorados. A origem Ads é inferida pela frase, não verificada pela plataforma.
+A tela de gravação é uma indicação visual enquanto o áudio pré-gravado está sendo preparado. Caso um arquivo não tenha sido configurado, o bot usa a alternativa textual. O modo QR pode deixar de funcionar se WhatsApp Web mudar. O bot não cria contatos na agenda do telefone.
 
-## 3. Alertas de venda pendente
+## 3. Notificações
 
-Quando o Pix é enviado com sucesso, o lead fica pendente no painel. Para receber alertas mesmo com o painel fechado, crie seu bot no Telegram, inicie uma conversa com ele, obtenha o chat ID e configure as duas variáveis acima. No painel, ative a opção Telegram e use Testar Telegram. Não publique o token. Alertas nativos de navegador são opcionais e dependem do painel aberto/permissão.
+O painel exibe um alerta para novas vendas pendentes enquanto estiver aberto. Permita notificações do navegador. Para avisos com o painel fechado, opcionalmente crie um bot no Telegram, inicie uma conversa com ele e salve o token e chat ID em Integrações. Clique Testar Telegram. O token fica no volume, não no GitHub. Proteja o acesso à conta Railway e ao volume.
 
-Só marque uma venda como confirmada após verificar o crédito na conta. A confirmação não envia o produto automaticamente. O botão Abrir conversa direciona para o WhatsApp; verifique a compatibilidade do seu número com o aplicativo. Para enviar mensagens manualmente, use um atendimento profissional compatível com seu número Cloud API.
+## 4. Segurança
 
-## 4. Segurança e limitações
+- Nunca compartilhe o QR, senha, volume ou arquivos de sessão.
+- O painel só envia a senha para o domínio Railway que você selecionou. Escolha o domínio da sua própria conta. Toda conexão pública deve utilizar HTTPS.
+- O Chromium utiliza parâmetros de sandbox reduzido para compatibilidade com contêiner; não faça o servidor acessar páginas de terceiros. Use um serviço dedicado e mantenha as dependências atualizadas.
+- Não coloque dados pessoais ou mídia privada no repositório. Dados são salvos no volume com acesso administrativo; configure retenção e backups conforme suas obrigações. Retenha apenas leads necessários.
+- O código não envia mensagens a partir de histórico, grupos ou lista de contatos. Ações dependem de evento recebido após o estado de conexão pronto. O bot começa desativado; desconectar pausa a automação.
+- Não existe confirmação bancária automática. Comercialize somente conteúdo autorizado e cumpra as promessas da oferta.
+- O projeto anterior Cloud API foi substituído; não precisa de WHATSAPP_TOKEN, META_APP_SECRET, WORKER_SECRET ou demais variáveis Meta no Netlify. Se já criou credenciais, remova-as pelo próprio painel do Netlify quando confirmar que não são utilizadas em outro serviço.
 
-- Webhook verifica a assinatura HMAC da Meta; processamento de fundo verifica assinatura própria. O painel exige autenticação e usa HTTPS em produção.
-- Eventos repetidos são deduplicados e alterações de etapa usam escrita condicional. Em falha de envio, a etapa passa para atendimento manual, sem reenvio automático; se uma execução for interrompida à força, o lead pode ficar em Enviando e deve ser assumido manualmente.
-- Não há lista de contatos, disparo em massa, reativação automática ou leitura do WhatsApp pessoal. O status de gravação não faz parte da integração Cloud API implementada.
-- Caso a fila esteja indisponível o webhook devolve erro; a Meta pode tentar novamente. Se um evento for recebido quando um envio já estiver em andamento, a automação não avança automaticamente, exceto recusa; use atendimento manual se necessário.
-- Custos e limites dependem dos planos Netlify e Meta; não há garantia de hospedagem gratuita ou disponibilidade contínua. Respeite regras da Meta e LGPD. O armazenamento retém histórico e deduplicação; o operador deve remover dados expirados em Data & Storage > Blobs conforme sua política de retenção.
-- O painel não substitui um CRM completo; não integra extrato bancário ou confirma vendas automaticamente. Use apenas afirmações verdadeiras e conteúdo licenciado.
+## Testes
 
-## Teste local
-
-Node 22+; npm install; npm test; npm run build. Para executar funções e Blobs localmente use Netlify Dev com um projeto vinculado. Nunca execute teste de envio com uma conta real sem configurar e conferir o gatilho.
-
-Documentação: https://docs.netlify.com/build/functions/background-functions/ • https://docs.netlify.com/build/data-and-storage/netlify-blobs/ • https://developers.facebook.com/documentation/business-messaging/whatsapp/overview/
+Na raiz: `npm test` e `npm run build`. Esses testes validam regras de entrada e estados; a sessão real do WhatsApp só pode ser testada depois de hospedar o motor e escanear um QR válido.

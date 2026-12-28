@@ -1,0 +1,153 @@
+import express from 'express';
+import multer from 'multer';
+import QRCode from 'qrcode';
+import wa from 'whatsapp-web.js';
+import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,unlinkSync} from 'node:fs';
+import path from 'node:path';
+import {createHash,timingSafeEqual,randomUUID} from 'node:crypto';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {defaults,configFrom,next,expand,refusal,normal} from './lib/flow.mjs';
+const {Client,LocalAuth,MessageMedia}=wa;
+const exec=promisify(execFile);
+const PASSWORD=process.env.ADMIN_PASSWORD||'';
+const ROOT=process.env.RAILWAY_VOLUME_MOUNT_PATH||process.env.DATA_DIR||'/data';
+const ORIGIN='https://rockflow.netlify.app';
+const MEDIA=path.join(ROOT,'media');
+mkdirSync(MEDIA,{recursive:true});
+const DB=path.join(ROOT,'rock.json');
+function load(){if(!existsSync(DB))return {cfg:{...defaults,initialMin:4,initialMax:7,mediaDelay:3},leads:{},telegram:{},media:{}};return JSON.parse(readFileSync(DB,'utf8'))}
+const state=load();
+state.cfg={...defaults,...state.cfg}; state.telegram??={};state.media??={};
+for(const l of Object.values(state.leads)){if(l.stage==='sending'){l.stage='manual';l.notice='Serviço reiniciado durante o envio; assuma manualmente.'}}
+function save(){const tmp=DB+'.tmp';writeFileSync(tmp,JSON.stringify(state),{mode:0o600});renameSync(tmp,DB)}
+save();
+let client=null, status='disconnected', qr=null, readyAt=0, generation=0;
+const delay=(a,b=a)=>new Promise(r=>setTimeout(r,(a+Math.random()*(b-a))*1000));
+const same=(a,b)=>Boolean(a&&b)&&timingSafeEqual(createHash('sha256').update(a).digest(),createHash('sha256').update(b).digest());
+const privateChat=id=>typeof id==='string'&&(/@c\.us$|@lid$/).test(id);
+const fresh=m=>status==='ready'&&Number.isFinite(m.timestamp)&&m.timestamp>readyAt&&Date.now()-m.timestamp*1000<300000;
+const eventCache=new Map(), sending=new Set(), outgoing=new Map();
+function remember(id){if(eventCache.has(id))return false;eventCache.set(id,Date.now());if(eventCache.size>2000)eventCache.delete(eventCache.keys().next().value);return true}
+function transition(id,stage,extra={}){const l=state.leads[id];if(!l)return;Object.assign(l,{stage,updatedAt:Date.now(),...extra});save()}
+function owns(id,run){return state.leads[id]?.stage==='sending'&&state.leads[id]?.run===run&&state.cfg.enabled&&status==='ready'}
+function info(){return {config:{...state.cfg},leads:Object.values(state.leads).sort((a,b)=>b.updatedAt-a.updatedAt),integration:status==='ready',connection:{status,qr},telegram:Boolean(state.telegram.token&&state.telegram.chat),media:Object.fromEntries(Object.entries(state.media).map(([k,v])=>[k,{kind:v.kind,name:v.name}]))}}
+async function notify(lead){const {token,chat}=state.telegram;if(!token||!chat)return false;const r=await fetch('https://api.telegram.org/bot'+token+'/sendMessage',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chat_id:chat,text:'🔔 Venda pendente — Rock\nCliente: '+(lead.name||'Sem nome')+'\nValor: R$ '+Number(lead.price).toFixed(2).replace('.',',')+'\nConfira o Pix no Rock Flow.'}),signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error('Falha no Telegram');return true}
+async function send(id,step,lead,cfg){
+  let body=step.value,options;
+  if(step.type==='text')body=expand(body,{...cfg,price:lead.price},lead);
+  else {const file=state.media[body];if(!file||file.kind!==step.type||!existsSync(path.join(MEDIA,file.file)))throw Error('Mídia ausente');body=MessageMedia.fromFilePath(path.join(MEDIA,file.file));if(step.type==='audio')options={sendAudioAsVoice:true}}
+  sending.add(id);
+  try{const m=await client.sendMessage(id,body,options);if(m?.id?._serialized)outgoing.set(m.id._serialized,Date.now());if(outgoing.size>1000)outgoing.delete(outgoing.keys().next().value)}
+  finally{sending.delete(id)}
+}
+async function incoming(m){
+  if(!privateChat(m.from)||m.fromMe||!fresh(m)||!state.cfg.enabled||!m.id?._serialized||!remember(m.id._serialized))return;
+  const id=m.from, old=state.leads[id], cfg={...state.cfg};
+  const text=m.type==='chat'?normal(m.body):'';
+  const plan=next(old,{type:m.type==='chat'?'text':m.type,timestamp:m.timestamp,text:{body:text}},cfg);
+  if(!plan)return;
+  if(!old){ // ONLY the explicitly matching, freshly received ad phrase creates a lead.
+    if(text!==normal(cfg.trigger))return;
+    state.leads[id]={id,phone:id.endsWith('@c.us')?id.split('@')[0]:null,name:'',price:cfg.price,createdAt:Date.now(),updatedAt:Date.now()};
+  }
+  const run=randomUUID();
+  transition(id,plan.steps.length?'sending':plan.stage,{run,...(plan.name?{name:plan.name}:{}),notice:null});
+  if(!plan.steps.length)return;
+  const lead=state.leads[id];
+  try{
+    if(!old){
+      try{const contact=await m.getContact();if(/^\d{7,20}$/.test(contact.number||'')){lead.phone=contact.number;save()}}catch{}
+    }
+    for(let i=0;i<plan.steps.length;i++){
+      const step=plan.steps[i];
+      if(!old&&i===0)await delay(cfg.initialMin,cfg.initialMax);
+      else if(i>0&&plan.steps[i-1].type==='audio')await delay(cfg.mediaDelay);
+      else await delay(cfg.replyMin,cfg.replyMax);
+      if(!owns(id,run))return;
+      if(step.type==='audio'&&!old){
+        const chat=await m.getChat();
+        try{await chat.sendStateRecording()}catch{}
+        try{await delay(12,15);if(!owns(id,run))return;await send(id,step,lead,cfg)}
+        finally{try{await chat.clearState()}catch{}}
+      }else await send(id,step,lead,cfg);
+    }
+    if(!owns(id,run))return;
+    transition(id,plan.stage,plan.stage==='pending'?{pendingAt:Date.now(),notice:'Pix enviado. Aguardando confirmação.'}:{});
+    if(plan.stage==='pending'&&cfg.notifications)try{await notify(lead)}catch{transition(id,'pending',{notice:'Pix enviado; alerta Telegram não entregue.'})}
+  }catch(e){if(state.leads[id]?.run===run&&state.leads[id]?.stage==='sending')transition(id,'manual',{notice:'Falha no envio. Assuma a conversa manualmente.'});console.error('Envio não concluído:',e.message)}
+}
+async function connect(){
+  if(client||['connecting','qr','ready'].includes(status))return;
+  if(PASSWORD.length<16)throw Error('Configure ADMIN_PASSWORD com 16 caracteres ou mais.');
+  if(process.env.RAILWAY_ENVIRONMENT&&!process.env.RAILWAY_VOLUME_MOUNT_PATH)throw Error('Anexe um volume persistente em /data antes de conectar.');
+  const gen=++generation;
+  status='connecting';qr=null;
+  const c=new Client({authStrategy:new LocalAuth({dataPath:path.join(ROOT,'session')}),puppeteer:{headless:true,executablePath:process.env.PUPPETEER_EXECUTABLE_PATH||'/usr/bin/chromium',args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage']}});
+  client=c;
+  c.on('qr',async code=>{if(gen!==generation)return;status='qr';const data=await QRCode.toDataURL(code,{width:280,margin:2});if(gen===generation&&status==='qr')qr=data});
+  c.on('authenticated',()=>{if(gen===generation){status='connecting';qr=null}});
+  c.on('ready',()=>{if(gen===generation){readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;console.log('WhatsApp pronto')}});
+  const disconnected=()=>{if(gen===generation){status='disconnected';qr=null;readyAt=0;state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();client=null;c.destroy().catch(()=>{})}};
+  c.on('disconnected',disconnected);c.on('auth_failure',disconnected);
+  c.on('message',m=>{if(gen===generation)incoming(m).catch(e=>console.error('Evento interrompido:',e.message))});
+  c.on('message_create',m=>{if(gen!==generation||!m.fromMe||!fresh(m)||!state.leads[m.to]||sending.has(m.to)||outgoing.has(m.id?._serialized))return;const l=state.leads[m.to];if(!['paid','cancelled','manual'].includes(l.stage))transition(m.to,'manual',{notice:'Atendimento manual iniciado.'})});
+  c.initialize().catch(e=>{console.error('Conexão falhou:',e.message);disconnected()});
+}
+async function disconnect(){const c=client;++generation;client=null;status='disconnected';qr=null;readyAt=0;state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();if(c){try{await c.logout()}catch{}try{await c.destroy()}catch{}}}
+const app=express();app.disable('x-powered-by');
+app.use((req,res,next)=>{
+  if(req.headers.origin===ORIGIN){res.set('Access-Control-Allow-Origin',ORIGIN);res.set('Vary','Origin');res.set('Access-Control-Allow-Headers','Authorization, Content-Type');res.set('Access-Control-Allow-Methods','GET, POST, OPTIONS')}
+  if(req.method==='OPTIONS')return res.sendStatus(204);
+  res.set('X-Content-Type-Options','nosniff');res.set('Referrer-Policy','no-referrer');next();
+});
+app.get('/health',(_,res)=>res.json({ok:true}));
+const failures=new Map();
+app.use('/api',(req,res,next)=>{
+  res.set('Cache-Control','no-store');
+  if(PASSWORD.length<16)return res.status(503).json({error:'Configure ADMIN_PASSWORD no Railway (mínimo 16 caracteres).'});
+  const ip=req.headers['x-real-ip']||req.socket.remoteAddress||'unknown',attempt=failures.get(ip)||{n:0,until:Date.now()+600000};
+  if(attempt.until<Date.now()){attempt.n=0;attempt.until=Date.now()+600000}
+  if(attempt.n>=10)return res.status(429).json({error:'Muitas tentativas. Aguarde alguns minutos.'});
+  if(!same(req.headers.authorization,'Bearer '+PASSWORD)){attempt.n++;failures.set(ip,attempt);if(failures.size>1000)failures.delete(failures.keys().next().value);return res.status(401).json({error:'Senha incorreta.'})}
+  failures.delete(ip);next()
+});
+app.get('/api',(_,res)=>res.json(info()));
+const uploader=multer({dest:MEDIA,limits:{fileSize:20*1024*1024,files:1}});
+app.post('/api/upload',uploader.single('file'),async(req,res)=>{
+  const f=req.file;if(!f)return res.status(400).json({error:'Selecione arquivo.'});
+  const kind=f.mimetype.startsWith('audio/')?'audio':f.mimetype==='video/mp4'?'video':null;
+  const id=String(Date.now())+String(Math.floor(Math.random()*9000+1000));
+  const dest=id+(kind==='audio'?'.ogg':'.mp4');
+  try{
+    if(!kind)throw Error('Formato inválido');
+    if(kind==='audio'){await exec('ffmpeg',['-y','-i',f.path,'-vn','-c:a','libopus','-ac','1','-b:a','32k',path.join(MEDIA,dest)],{timeout:60000});unlinkSync(f.path)}
+    else renameSync(f.path,path.join(MEDIA,dest));
+    state.media[id]={kind,file:dest,name:String(f.originalname).slice(0,150)};save();res.json({media:{id}})
+  }catch(e){try{unlinkSync(f.path)}catch{}try{unlinkSync(path.join(MEDIA,dest))}catch{}res.status(400).json({error:'Não foi possível processar a mídia.'})}
+});
+app.use(express.json({limit:'100kb'}));
+app.post('/api',async(req,res)=>{
+ try{
+  const b=req.body||{};
+  if(b.action==='connect'){await connect();return res.json({ok:true})}
+  if(b.action==='disconnect'){await disconnect();return res.json({ok:true})}
+  if(b.action==='save'){
+    const cfg=configFrom(b.config||{},state.cfg);
+    if(cfg.enabled&&status!=='ready')return res.status(409).json({error:'Conecte o WhatsApp primeiro.'});
+    for(const k of ['audio','video'])if(cfg[k]&&state.media[cfg[k]]?.kind!==k)return res.status(400).json({error:'Envie a mídia pelo painel e salve o ID gerado.'});
+    state.cfg=cfg;if(!cfg.enabled)for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();return res.json({config:cfg})
+  }
+  if(b.action==='lead'&&typeof b.id==='string'&&Object.hasOwn(state.leads,b.id)&&['paid','manual','cancelled','pending'].includes(b.stage)){
+    if(b.stage==='paid'&&state.leads[b.id].stage!=='pending')return res.status(409).json({error:'Só confirme Pix pendentes.'});
+    transition(b.id,b.stage,b.stage==='paid'?{paidAt:Date.now(),notice:'Pagamento confirmado manualmente.'}:{});
+    return res.json({ok:true})
+  }
+  if(b.action==='telegram'){if(typeof b.token!=='string'||typeof b.chat!=='string'||!/^\d+:[\w-]+$/.test(b.token)||! /^-?\d+$/.test(b.chat))return res.status(400).json({error:'Token ou chat ID inválido.'});state.telegram={token:b.token,chat:b.chat};save();return res.json({ok:true})}
+  if(b.action==='testTelegram')return res.json({ok:await notify({name:'Teste do painel',price:10})});
+  return res.status(400).json({error:'Ação inválida.'})
+ }catch(e){return res.status(400).json({error:e.message||'Falha ao concluir.'})}
+});
+app.use(express.static(path.join(process.cwd(),'public'),{index:'index.html',setHeaders(res){res.set('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://*.up.railway.app; frame-ancestors 'none'; base-uri 'self'")}}));
+app.use((err,req,res,next)=>res.status(400).json({error:'Arquivo inválido ou acima do limite.'}));
+app.listen(Number(process.env.PORT)||8080,'0.0.0.0',()=>{console.log('Rock Flow QR disponível');if(PASSWORD.length>=16&&existsSync(path.join(ROOT,'session'))&&(!process.env.RAILWAY_ENVIRONMENT||process.env.RAILWAY_VOLUME_MOUNT_PATH))connect().catch(e=>console.error('Reconexão:',e.message))});

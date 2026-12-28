@@ -39,6 +39,11 @@ function render(data,initial=false){
  $('m-leads').textContent=leads.length;$('m-pending').textContent=pending.length;$('m-paid').textContent=paid.length;$('m-money').textContent=fmt.format(paid.reduce((t,l)=>t+l.price,0));$('m-rate').textContent='Conversão: '+(leads.length?(paid.length/leads.length*100).toFixed(1).replace('.',','):0)+'%';$('nav-count').textContent=pending.length;
  $('toggle').textContent=data.config.enabled?'Pausar bot':'Ativar bot';$('side-status').textContent=data.config.enabled?'● Bot ativo':'● Desativado';$('side-status').className='pill '+(data.config.enabled?'on':'');$('banner').hidden=data.integration;$('banner').textContent='WhatsApp desconectado. Abra Integrações e escaneie o QR Code.';
  $('integration-info').textContent={ready:'WhatsApp conectado.',qr:'Escaneie o QR Code abaixo.',connecting:'Iniciando sessão. Aguarde alguns segundos.',disconnected:'WhatsApp desconectado.'}[data.connection?.status]||'Aguardando conexão.';
+ const d=data.diagnosis;if(d){
+   $('diagnostic-count').textContent='Eventos: '+d.events+' • Mensagens recuperadas: '+d.fallback+' • Aceitas: '+d.accepted;
+   $('diagnostic-last').textContent=d.lastReason+(d.lastAt?' — '+new Date(d.lastAt).toLocaleTimeString('pt-BR'):'');
+   $('diagnostic-poll').textContent=d.pollError||(d.pollAt?'Última verificação: '+new Date(d.pollAt).toLocaleTimeString('pt-BR'):'Verificação de mensagens ainda não iniciada.');
+ }
  const qr=data.connection?.qr;$('qr-wrap').hidden=!qr;if(qr)$('qr-img').src=qr;else $('qr-img').removeAttribute('src');
  $('connect-wa').disabled=['ready','connecting','qr'].includes(data.connection?.status);$('disconnect-wa').disabled=data.connection?.status==='disconnected';
  $('telegram-state').textContent=data.telegram?'Telegram configurado.':'Telegram opcional: informe o token e o chat ID para alertas com o painel fechado.';

@@ -7,7 +7,7 @@ import path from 'node:path';
 import {createHash,timingSafeEqual,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {defaults,configFrom,next,expand,refusal,normal} from './lib/flow.mjs';
+import {defaults,configFrom,next,expand,normal,matchesTrigger,timestampSeconds,freshAfter} from './lib/flow.mjs';
 const {Client,LocalAuth,MessageMedia}=wa;
 const exec=promisify(execFile);
 const PASSWORD=process.env.ADMIN_PASSWORD||'';
@@ -22,16 +22,21 @@ state.cfg={...defaults,...state.cfg}; state.telegram??={};state.media??={};
 for(const l of Object.values(state.leads)){if(l.stage==='sending'){l.stage='manual';l.notice='Serviço reiniciado durante o envio; assuma manualmente.'}}
 function save(){const tmp=DB+'.tmp';writeFileSync(tmp,JSON.stringify(state),{mode:0o600});renameSync(tmp,DB)}
 save();
-let client=null, status='disconnected', qr=null, readyAt=0, generation=0;
+let client=null, status='disconnected', qr=null, readyAt=0, generation=0, polling=false;
+const diagnosis={events:0,fallback:0,accepted:0,lastAt:null,lastReason:'Aguardando mensagem nova.',lastSource:null,pollAt:null,pollError:null};
+function diagnostic(reason,source){
+  diagnosis.lastAt=Date.now();diagnosis.lastReason=reason;diagnosis.lastSource=source;
+  console.log('[entrada]',source,reason);
+}
 const delay=(a,b=a)=>new Promise(r=>setTimeout(r,(a+Math.random()*(b-a))*1000));
 const same=(a,b)=>Boolean(a&&b)&&timingSafeEqual(createHash('sha256').update(a).digest(),createHash('sha256').update(b).digest());
 const privateChat=id=>typeof id==='string'&&(/@c\.us$|@lid$/).test(id);
-const fresh=m=>status==='ready'&&Number.isFinite(m.timestamp)&&m.timestamp>readyAt&&Date.now()-m.timestamp*1000<300000;
+const fresh=m=>status==='ready'&&freshAfter(m.timestamp,readyAt*1000);
 const eventCache=new Map(), sending=new Set(), outgoing=new Map();
 function remember(id){if(eventCache.has(id))return false;eventCache.set(id,Date.now());if(eventCache.size>2000)eventCache.delete(eventCache.keys().next().value);return true}
 function transition(id,stage,extra={}){const l=state.leads[id];if(!l)return;Object.assign(l,{stage,updatedAt:Date.now(),...extra});save()}
 function owns(id,run){return state.leads[id]?.stage==='sending'&&state.leads[id]?.run===run&&state.cfg.enabled&&status==='ready'}
-function info(){return {config:{...state.cfg},leads:Object.values(state.leads).sort((a,b)=>b.updatedAt-a.updatedAt),integration:status==='ready',connection:{status,qr},telegram:Boolean(state.telegram.token&&state.telegram.chat),media:Object.fromEntries(Object.entries(state.media).map(([k,v])=>[k,{kind:v.kind,name:v.name}]))}}
+function info(){return {config:{...state.cfg},leads:Object.values(state.leads).sort((a,b)=>b.updatedAt-a.updatedAt),integration:status==='ready',connection:{status,qr},diagnosis:{...diagnosis},telegram:Boolean(state.telegram.token&&state.telegram.chat),media:Object.fromEntries(Object.entries(state.media).map(([k,v])=>[k,{kind:v.kind,name:v.name}]))}}
 async function notify(lead){const {token,chat}=state.telegram;if(!token||!chat)return false;const r=await fetch('https://api.telegram.org/bot'+token+'/sendMessage',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chat_id:chat,text:'🔔 Venda pendente — Rock\nCliente: '+(lead.name||'Sem nome')+'\nValor: R$ '+Number(lead.price).toFixed(2).replace('.',',')+'\nConfira o Pix no Rock Flow.'}),signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error('Falha no Telegram');return true}
 async function send(id,step,lead,cfg){
   let body=step.value,options;
@@ -41,23 +46,37 @@ async function send(id,step,lead,cfg){
   try{const m=await client.sendMessage(id,body,options);if(m?.id?._serialized)outgoing.set(m.id._serialized,Date.now());if(outgoing.size>1000)outgoing.delete(outgoing.keys().next().value)}
   finally{sending.delete(id)}
 }
-async function incoming(m){
-  if(!privateChat(m.from)||m.fromMe||!fresh(m)||!state.cfg.enabled||!m.id?._serialized||!remember(m.id._serialized))return;
-  const id=m.from, old=state.leads[id], cfg={...state.cfg};
-  const text=m.type==='chat'?normal(m.body):'';
-  const plan=next(old,{type:m.type==='chat'?'text':m.type,timestamp:m.timestamp,text:{body:text}},cfg);
-  if(!plan)return;
-  if(!old){ // ONLY the explicitly matching, freshly received ad phrase creates a lead.
-    if(text!==normal(cfg.trigger))return;
+async function incoming(m,source='evento'){
+  if(!m||m.fromMe)return;
+  const id=typeof m.from==='string'?m.from:m.from?._serialized;
+  if(!privateChat(id))return;
+  if(!fresh(m)){if(source!=='consulta')diagnostic('Mensagem antiga, data inválida ou sessão não pronta. Ignorada.',source);return} // no history replay, including fallback
+  const messageId=m.id?._serialized;
+  if(!messageId){diagnostic('Mensagem sem identificador. Ignorada.',source);return}
+  if(!remember(messageId))return;
+  if(source==='consulta')diagnosis.fallback++;else diagnosis.events++;
+  if(!state.cfg.enabled){diagnostic('Bot pausado. Ignorada.',source);return}
+  if(!freshAfter(m.timestamp,state.cfg.enabledAt||0)){diagnostic('Mensagem anterior à ativação. Ignorada.',source);return}
+  const old=state.leads[id], cfg={...state.cfg};
+  const text=m.type==='chat'||m.type==='text'?normal(m.body):'';
+  const type=m.type==='chat'||m.type==='text'?'text':m.type;
+  const plan=next(old,{type,timestamp:timestampSeconds(m.timestamp),text:{body:text}},cfg);
+  if(!plan){
+    diagnostic(!old?'Texto diferente do gatilho configurado. Ignorada.':'Etapa sem avanço automático. Ignorada.',source);
+    return;
+  }
+  if(!old){ // exact opt-in phrase, except invisible presentation differences.
+    if(!matchesTrigger(text,cfg.trigger))return;
     state.leads[id]={id,phone:id.endsWith('@c.us')?id.split('@')[0]:null,name:'',price:cfg.price,createdAt:Date.now(),updatedAt:Date.now()};
   }
+  diagnosis.accepted++;diagnostic('Mensagem aceita: '+plan.stage,source);
   const run=randomUUID();
   transition(id,plan.steps.length?'sending':plan.stage,{run,...(plan.name?{name:plan.name}:{}),notice:null});
   if(!plan.steps.length)return;
   const lead=state.leads[id];
   try{
     if(!old){
-      try{const contact=await m.getContact();if(/^\d{7,20}$/.test(contact.number||'')){lead.phone=contact.number;save()}}catch{}
+      m.getContact().then(contact=>{if(/^\d{7,20}$/.test(contact.number||'')&&state.leads[id]===lead){lead.phone=contact.number;save()}}).catch(()=>{})
     }
     for(let i=0;i<plan.steps.length;i++){
       const step=plan.steps[i];
@@ -66,15 +85,14 @@ async function incoming(m){
       else await delay(cfg.replyMin,cfg.replyMax);
       if(!owns(id,run))return;
       if(step.type==='audio'&&!old){
-        const chat=await m.getChat();
-        try{await chat.sendStateRecording()}catch{}
+        let chat;try{chat=await m.getChat();await chat.sendStateRecording()}catch{}
         try{await delay(12,15);if(!owns(id,run))return;await send(id,step,lead,cfg)}
-        finally{try{await chat.clearState()}catch{}}
+        finally{try{await chat?.clearState()}catch{}}
       }else await send(id,step,lead,cfg);
     }
     if(!owns(id,run))return;
     transition(id,plan.stage,plan.stage==='pending'?{pendingAt:Date.now(),notice:'Pix enviado. Aguardando confirmação.'}:{});
-    if(plan.stage==='pending'&&cfg.notifications)try{await notify(lead)}catch{transition(id,'pending',{notice:'Pix enviado; alerta Telegram não entregue.'})}
+    if(plan.stage==='pending'&&cfg.notifications)try{await notify(lead)}catch{if(state.leads[id]?.stage==='pending')transition(id,'pending',{notice:'Pix enviado; alerta Telegram não entregue.'})}
   }catch(e){if(state.leads[id]?.run===run&&state.leads[id]?.stage==='sending')transition(id,'manual',{notice:'Falha no envio. Assuma a conversa manualmente.'});console.error('Envio não concluído:',e.message)}
 }
 async function connect(){
@@ -90,10 +108,28 @@ async function connect(){
   c.on('ready',()=>{if(gen===generation){readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;console.log('WhatsApp pronto')}});
   const disconnected=()=>{if(gen===generation){status='disconnected';qr=null;readyAt=0;state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();client=null;c.destroy().catch(()=>{})}};
   c.on('disconnected',disconnected);c.on('auth_failure',disconnected);
-  c.on('message',m=>{if(gen===generation)incoming(m).catch(e=>console.error('Evento interrompido:',e.message))});
+  const receive=(m,source)=>{if(gen===generation)incoming(m,source).catch(e=>console.error('Evento interrompido:',e.message))};
+  c.on('message',m=>receive(m,'evento'));
+  // Both documented events may carry the same inbound message; remember() deduplicates.
+  c.on('message_create',m=>{if(!m.fromMe)receive(m,'message_create')});
+  c.on('unread_count',chat=>{if(chat?.unreadCount>0&&chat.lastMessage&&!chat.lastMessage.fromMe)receive(chat.lastMessage,'consulta')});
   c.on('message_create',m=>{if(gen!==generation||!m.fromMe||!fresh(m)||!state.leads[m.to]||sending.has(m.to)||outgoing.has(m.id?._serialized))return;const l=state.leads[m.to];if(!['paid','cancelled','manual'].includes(l.stage))transition(m.to,'manual',{notice:'Atendimento manual iniciado.'})});
   c.initialize().catch(e=>{console.error('Conexão falhou:',e.message);disconnected()});
 }
+async function pollUnread(){
+  if(polling||status!=='ready'||!state.cfg.enabled||!client)return;
+  polling=true;const c=client,gen=generation;
+  try{
+    const chats=await c.getChats();
+    if(gen!==generation||status!=='ready'||!state.cfg.enabled)return;
+    diagnosis.pollAt=Date.now();diagnosis.pollError=null;
+    for(const chat of chats.filter(x=>x.unreadCount>0&&!x.isGroup&&x.lastMessage&&!x.lastMessage.fromMe&&privateChat(x.lastMessage.from)&&fresh(x.lastMessage)).slice(0,12)){
+      incoming(chat.lastMessage,'consulta').catch(e=>console.error('Consulta interrompida:',e.message));
+    }
+  }catch(e){diagnosis.pollError='Não foi possível verificar novas mensagens.'}
+  finally{polling=false}
+}
+setInterval(()=>{pollUnread()},12000).unref();
 async function disconnect(){const c=client;++generation;client=null;status='disconnected';qr=null;readyAt=0;state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();if(c){try{await c.logout()}catch{}try{await c.destroy()}catch{}}}
 const app=express();app.disable('x-powered-by');
 app.use((req,res,next)=>{

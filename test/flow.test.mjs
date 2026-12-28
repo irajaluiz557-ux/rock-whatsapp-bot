@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {defaults,next,configFrom,expand} from '../lib/flow.mjs';
+import {defaults,next,configFrom,expand,freshAfter,matchesTrigger,timestampSeconds} from '../lib/flow.mjs';
 import {signature,verify,same} from '../lib/security.mjs';
 const now=Date.now(),cfg={...defaults,enabled:true,enabledAt:now-5000,pix:'chave-exemplo',audio:'123456',video:'234567'};
 const msg=(body,time=now)=>({type:'text',timestamp:Math.floor(time/1000),text:{body}});
@@ -33,4 +33,20 @@ test('configuração exige Pix e preserva gatilho',()=>{
 });
 test('assinatura e comparação de segurança',()=>{
  const sig=signature('payload','secret');assert.ok(verify('payload',sig,'secret'));assert.ok(!verify('other',sig,'secret'));assert.ok(!verify('payload',sig,''));assert.ok(!same('',''));
+});
+
+test('gatilho aceita apenas diferenças invisíveis de apresentação',()=>{
+  const variant=cfg.trigger.replace('músicas de','músicas  de').replace('🤘','🤘\uFE0F');
+  assert.equal(matchesTrigger(variant,cfg.trigger),true);
+  assert.equal(matchesTrigger(cfg.trigger.replace('R$10','R$11'),cfg.trigger),false);
+  assert.equal(matchesTrigger('Oi',cfg.trigger),false);
+  assert.equal(next(null,msg(variant),cfg,now).stage,'name');
+});
+test('timestamp string/milissegundos e rejeição de histórico',()=>{
+  assert.equal(timestampSeconds(String(Math.floor(now/1000))),Math.floor(now/1000));
+  assert.equal(timestampSeconds(now),Math.floor(now/1000));
+  assert.equal(freshAfter(now-10000,now-5000,now),false);
+  assert.equal(freshAfter('invalid',now-5000,now),false);
+  assert.equal(freshAfter(now+120000,now-5000,now),false);
+  assert.equal(freshAfter(String(Math.floor(now/1000)),now-5000,now),true);
 });

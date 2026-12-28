@@ -2,8 +2,9 @@ import express from 'express';
 import multer from 'multer';
 import QRCode from 'qrcode';
 import wa from 'whatsapp-web.js';
-import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,unlinkSync,rmSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,unlinkSync,rmSync,readlinkSync} from 'node:fs';
 import path from 'node:path';
+import {hostname} from 'node:os';
 import {createHash,timingSafeEqual,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -13,6 +14,29 @@ const exec=promisify(execFile);
 const PASSWORD=process.env.ADMIN_PASSWORD||'';
 const ROOT=process.env.RAILWAY_VOLUME_MOUNT_PATH||process.env.DATA_DIR||'/data';
 const ORIGIN='https://rockflow.netlify.app';
+const SESSION=path.join(ROOT,'session');
+const PROFILE=path.join(SESSION,'session');
+const CONNECT_TIMEOUT=180000;
+// Railway mounts the volume into only one replica. Never remove a lock
+// owned by a live process in this container, or touch the account data.
+function recoverStaleChromiumLock(){
+  let target;
+  try{target=readlinkSync(path.join(PROFILE,'SingletonLock'))}catch(e){if(e.code==='ENOENT')return;throw e}
+  const match=/^(.+)-(\d+)$/.exec(target);
+  if(!match)throw Error('Bloqueio do Chromium não reconhecido.');
+  const [,host,pid]=match;
+  if(host===hostname()){
+    try{process.kill(Number(pid),0);throw Error('Ainda existe um processo Chromium usando a sessão.')}
+    catch(e){if(e.code!=='ESRCH')throw e}
+  }else if(!process.env.RAILWAY_VOLUME_MOUNT_PATH){
+    throw Error('Sessão pertence a outro computador.');
+  }
+  // Only transient singleton artifacts. The WhatsApp credentials are preserved.
+  for(const name of ['SingletonSocket','SingletonCookie','SingletonLock']){
+    try{unlinkSync(path.join(PROFILE,name))}catch(e){if(e.code!=='ENOENT')throw e}
+  }
+  console.log('Bloqueio antigo do Chromium removido; sessão preservada.');
+}
 const MEDIA=path.join(ROOT,'media');
 mkdirSync(MEDIA,{recursive:true});
 const DB=path.join(ROOT,'rock.json');
@@ -104,12 +128,14 @@ async function connect(){
   if(client)throw Error('Já existe uma sessão em andamento. Desconecte ou redefina primeiro.');
   if(PASSWORD.length<16)throw Error('Configure ADMIN_PASSWORD com 16 caracteres ou mais.');
   if(process.env.RAILWAY_ENVIRONMENT&&!process.env.RAILWAY_VOLUME_MOUNT_PATH)throw Error('Anexe um volume persistente em /data antes de conectar.');
+  recoverStaleChromiumLock();
   const gen=++generation;
+  console.log('Iniciando navegador do WhatsApp');
   status='connecting';qr=null;connectionError=null;clearConnectTimer();
-  const c=new Client({authStrategy:new LocalAuth({dataPath:path.join(ROOT,'session')}),puppeteer:{headless:true,executablePath:process.env.PUPPETEER_EXECUTABLE_PATH||'/usr/bin/chromium',args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage']}});
+  const c=new Client({authStrategy:new LocalAuth({dataPath:SESSION}),authTimeoutMs:CONNECT_TIMEOUT,puppeteer:{headless:true,timeout:60000,protocolTimeout:CONNECT_TIMEOUT,executablePath:process.env.PUPPETEER_EXECUTABLE_PATH||'/usr/bin/chromium',args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage']}});
   client=c;
-  c.on('qr',async code=>{if(gen!==generation)return;clearConnectTimer();status='qr';const data=await QRCode.toDataURL(code,{width:280,margin:2});if(gen===generation&&status==='qr')qr=data});
-  c.on('authenticated',()=>{if(gen===generation){status='connecting';qr=null;clearConnectTimer();connectTimer=setTimeout(()=>{if(gen===generation&&status==='connecting'){status='error';connectionError='Autenticado, mas WhatsApp Web não ficou pronto. Redefina a sessão.'}},90000)}});
+  c.on('qr',async code=>{if(gen!==generation)return;clearConnectTimer();status='qr';console.log('QR Code gerado (disponível no painel autenticado)');const data=await QRCode.toDataURL(code,{width:280,margin:2});if(gen===generation&&status==='qr')qr=data});
+  c.on('authenticated',()=>{if(gen===generation){status='connecting';qr=null;console.log('WhatsApp autenticado; aguardando sessão pronta');clearConnectTimer();connectTimer=setTimeout(()=>{if(gen===generation&&status==='connecting'){status='error';connectionError='Autenticado, mas WhatsApp Web não ficou pronto. Redefina a sessão.'}},CONNECT_TIMEOUT+15000)}});
   c.on('ready',()=>{if(gen===generation){clearConnectTimer();readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;connectionError=null;console.log('WhatsApp pronto')}});
   const disconnected=(reason)=>{if(gen===generation){clearConnectTimer();status='error';connectionError=reason==='auth_failure'?'WhatsApp recusou a sessão. Redefina e escaneie novamente.':'A sessão foi interrompida. Desconecte ou redefina antes de reconectar.';qr=null;readyAt=0;pauseAutomation();console.warn('Sessão interrompida:',reason)}};
   c.on('disconnected',()=>disconnected('disconnected'));c.on('auth_failure',()=>disconnected('auth_failure'));
@@ -119,7 +145,7 @@ async function connect(){
   c.on('message_create',m=>{if(!m.fromMe)receive(m,'message_create')});
   c.on('unread_count',chat=>{if(chat?.unreadCount>0&&chat.lastMessage&&!chat.lastMessage.fromMe)receive(chat.lastMessage,'consulta')});
   c.on('message_create',m=>{if(gen!==generation||!m.fromMe||!fresh(m)||!state.leads[m.to]||sending.has(m.to)||outgoing.has(m.id?._serialized))return;const l=state.leads[m.to];if(!['paid','cancelled','manual'].includes(l.stage))transition(m.to,'manual',{notice:'Atendimento manual iniciado.'})});
-  connectTimer=setTimeout(()=>{if(gen===generation&&status==='connecting'){status='error';connectionError='Não apareceu um QR Code em 90 segundos. Redefina a sessão.'}},90000);
+  connectTimer=setTimeout(()=>{if(gen===generation&&status==='connecting'){status='error';connectionError='Não apareceu um QR Code em 3 minutos. Redefina a sessão.'}},CONNECT_TIMEOUT+15000);
   const task=c.initialize().catch(e=>{console.error('Conexão falhou:',e.message);if(gen===generation){disconnected('initialize');connectionError='Não foi possível iniciar o navegador do WhatsApp. Tente redefinir a sessão.'}});
   initializing=task;task.finally(()=>{if(initializing===task)initializing=null});
 }
@@ -148,7 +174,7 @@ async function disconnect(reset=false){
     // The browser may have been created while initialize() was still running.
     if(c?.pupBrowser?.isConnected())await bounded(c.pupBrowser.close(),10000);
     client=null;initializing=null;
-    if(reset)rmSync(path.join(ROOT,'session'),{recursive:true,force:true});
+    if(reset)rmSync(SESSION,{recursive:true,force:true});
     status='disconnected';connectionError=null;
   }catch(e){
     status='error';connectionError='Não foi possível encerrar o navegador com segurança. Reinicie o serviço Railway e tente novamente.';
@@ -190,9 +216,9 @@ app.use(express.json({limit:'100kb'}));
 app.post('/api',async(req,res)=>{
  try{
   const b=req.body||{};
-  if(b.action==='connect'){await connect();return res.json({ok:true})}
+  if(b.action==='connect'){console.log('Solicitação de conexão recebida');await connect();return res.json({ok:true})}
   if(b.action==='disconnect'){await disconnect();return res.json({ok:true})}
-  if(b.action==='resetSession'){await disconnect(true);return res.json({ok:true})}
+  if(b.action==='resetSession'){console.log('Solicitação de redefinição da sessão recebida');await disconnect(true);return res.json({ok:true})}
   if(b.action==='save'){
     const cfg=configFrom(b.config||{},state.cfg);
     if(cfg.enabled&&status!=='ready')return res.status(409).json({error:'Conecte o WhatsApp primeiro.'});
@@ -211,4 +237,16 @@ app.post('/api',async(req,res)=>{
 });
 app.use(express.static(path.join(process.cwd(),'public'),{index:'index.html',setHeaders(res){res.set('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://*.up.railway.app; frame-ancestors 'none'; base-uri 'self'")}}));
 app.use((err,req,res,next)=>res.status(400).json({error:'Arquivo inválido ou acima do limite.'}));
-app.listen(Number(process.env.PORT)||8080,'0.0.0.0',()=>{console.log('Rock Flow QR disponível');if(PASSWORD.length>=16&&existsSync(path.join(ROOT,'session'))&&(!process.env.RAILWAY_ENVIRONMENT||process.env.RAILWAY_VOLUME_MOUNT_PATH))connect().catch(e=>console.error('Reconexão:',e.message))});
+const server=app.listen(Number(process.env.PORT)||8080,'0.0.0.0',()=>{console.log('Rock Flow QR disponível');if(PASSWORD.length>=16&&existsSync(path.join(ROOT,'session'))&&(!process.env.RAILWAY_ENVIRONMENT||process.env.RAILWAY_VOLUME_MOUNT_PATH))connect().catch(e=>console.error('Reconexão:',e.message))});
+
+// Close Chrome before Railway stops the container to avoid stale profile locks.
+let shuttingDown=false;
+async function shutdown(){
+  if(shuttingDown)return;shuttingDown=true;
+  ++generation;clearConnectTimer();status='stopping';readyAt=0;
+  server.close();
+  try{if(client?.pupBrowser?.isConnected())await bounded(client.pupBrowser.close(),8000)}catch(e){console.warn('Encerramento do Chromium:',e.message)}
+  process.exit(0);
+}
+process.once('SIGTERM',shutdown);
+process.once('SIGINT',shutdown);

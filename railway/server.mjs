@@ -199,6 +199,59 @@ app.use('/api',(req,res,next)=>{
   failures.delete(ip);next()
 });
 app.get('/api',(_,res)=>res.json(info()));
+// RockVoice uses only authenticated, user-confirmed one-recipient sends.
+// No contacts are enumerated and no automated funnel is triggered by this route.
+app.get('/api/voice/status',(_,res)=>res.json({connection:{status,qr,error:connectionError}}));
+const voiceUpload=multer({dest:MEDIA,limits:{fileSize:20*1024*1024,files:1,fields:3,fieldSize:256}});
+let voiceBusy=false, lastVoiceAt=0;
+const voiceRequests=new Map();
+app.post('/api/voice/send',voiceUpload.single('audio'),async(req,res)=>{
+  const file=req.file,phone=String(req.body?.phone||'').replace(/^\+/,'');
+  const requestId=String(req.body?.requestId||'');
+  let output=null,claimed=false;
+  try{
+    if(!file||!/^\d{8,15}$/.test(phone)||! /^[a-f0-9-]{36}$/i.test(requestId))return res.status(400).json({error:'Informe o número completo (DDI + DDD + número) e um áudio.'});
+    if(status!=='ready'||!client)return res.status(409).json({error:'WhatsApp não conectado. Abra Integrações e conecte primeiro.'});
+    for(const [key,value] of voiceRequests)if(Date.now()-value.at>15*60*1000)voiceRequests.delete(key);
+    const previous=voiceRequests.get(requestId);
+    if(previous)return res.status(409).json({error:'Esta solicitação já foi processada ou está em andamento. Confira a conversa antes de reenviar.'});
+    if(voiceBusy||Date.now()-lastVoiceAt<2000)return res.status(429).json({error:'Aguarde o envio anterior terminar.'});
+    voiceBusy=true;claimed=true;lastVoiceAt=Date.now();voiceRequests.set(requestId,{at:Date.now()});
+    const c=client,gen=generation;
+    const number=await c.getNumberId(phone);
+    const id=number?._serialized;
+    if(!privateChat(id))return res.status(404).json({error:'Número não encontrado no WhatsApp.'});
+    let related=Object.values(state.leads).filter(l=>l.id===id||l.phone===phone);
+    if(sending.has(id)||related.some(l=>l.stage==='sending'||sending.has(l.id)))return res.status(409).json({error:'Já há uma resposta automática em envio para este contato. Aguarde ou pause o bot.'});
+    output=file.path+'.ogg';
+    const inputOptions=['-protocol_whitelist','file,pipe','-format_whitelist','mp3,ogg,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,wav,aac,flac,amr'];
+    const probe=await exec('ffprobe',['-v','error',...inputOptions,'-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',file.path],{timeout:15000});
+    const duration=Number(probe.stdout.trim());
+    if(!Number.isFinite(duration)||duration<=0||duration>300)return res.status(400).json({error:'Use um áudio válido de até 5 minutos.'});
+    await exec('ffmpeg',['-nostdin','-y',...inputOptions,'-i',file.path,'-vn','-c:a','libopus','-ac','1','-b:a','32k','-f','ogg',output],{timeout:65000});
+    if(gen!==generation||status!=='ready'||client!==c)return res.status(409).json({error:'A sessão foi interrompida. Reconecte antes de enviar.'});
+    // A manually selected recipient stays in manual mode instead of racing the funnel.
+    related=Object.values(state.leads).filter(l=>l.id===id||l.phone===phone);
+    if(sending.has(id)||related.some(l=>l.stage==='sending'||sending.has(l.id)))return res.status(409).json({error:'O fluxo automático iniciou uma resposta. Aguarde ou pause o bot.'});
+    for(const lead of related)if(!['paid','cancelled','manual','pending'].includes(lead.stage))transition(lead.id,'manual',{notice:'Atendimento manual pelo RockVoice.'});
+    sending.add(id);
+    try{
+      const message=await c.sendMessage(id,MessageMedia.fromFilePath(output),{sendAudioAsVoice:true,sendSeen:false,waitUntilMsgSent:true});
+      if(!message?.id?._serialized)throw Error('Envio não confirmado');
+      outgoing.set(message.id._serialized,Date.now());
+      if(outgoing.size>1000)outgoing.delete(outgoing.keys().next().value);
+    }finally{sending.delete(id)}
+    res.json({ok:true});
+  }catch(e){
+    console.warn('RockVoice: envio não confirmado.');
+    res.status(502).json({error:'Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente.'});
+  }finally{
+    if(claimed)voiceBusy=false;
+    if(file)try{unlinkSync(file.path)}catch{}
+    if(output)try{unlinkSync(output)}catch{}
+  }
+});
+
 const uploader=multer({dest:MEDIA,limits:{fileSize:20*1024*1024,files:1}});
 app.post('/api/upload',uploader.single('file'),async(req,res)=>{
   const f=req.file;if(!f)return res.status(400).json({error:'Selecione arquivo.'});

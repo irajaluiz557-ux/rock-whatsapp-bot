@@ -38,14 +38,15 @@ function render(data,initial=false){
  snapshot=data;const leads=data.leads,pending=leads.filter(l=>l.stage==='pending'),paid=leads.filter(l=>l.stage==='paid');
  $('m-leads').textContent=leads.length;$('m-pending').textContent=pending.length;$('m-paid').textContent=paid.length;$('m-money').textContent=fmt.format(paid.reduce((t,l)=>t+l.price,0));$('m-rate').textContent='Conversão: '+(leads.length?(paid.length/leads.length*100).toFixed(1).replace('.',','):0)+'%';$('nav-count').textContent=pending.length;
  $('toggle').textContent=data.config.enabled?'Pausar bot':'Ativar bot';$('side-status').textContent=data.config.enabled?'● Bot ativo':'● Desativado';$('side-status').className='pill '+(data.config.enabled?'on':'');$('banner').hidden=data.integration;$('banner').textContent='WhatsApp desconectado. Abra Integrações e escaneie o QR Code.';
- $('integration-info').textContent={ready:'WhatsApp conectado.',qr:'Escaneie o QR Code abaixo.',connecting:'Iniciando sessão. Aguarde alguns segundos.',disconnected:'WhatsApp desconectado.'}[data.connection?.status]||'Aguardando conexão.';
+ $('integration-info').textContent={ready:'WhatsApp conectado.',qr:'Escaneie o QR Code abaixo.',connecting:'Iniciando sessão. Aguarde alguns segundos.',disconnected:'WhatsApp desconectado.',stopping:'Encerrando sessão...',error:'Sessão com erro.'}[data.connection?.status]||'Aguardando conexão.';
+ if(data.connection?.error)$('integration-info').textContent+=' '+data.connection.error;
  const d=data.diagnosis;if(d){
    $('diagnostic-count').textContent='Eventos: '+d.events+' • Mensagens recuperadas: '+d.fallback+' • Aceitas: '+d.accepted;
    $('diagnostic-last').textContent=d.lastReason+(d.lastAt?' — '+new Date(d.lastAt).toLocaleTimeString('pt-BR'):'');
    $('diagnostic-poll').textContent=d.pollError||(d.pollAt?'Última verificação: '+new Date(d.pollAt).toLocaleTimeString('pt-BR'):'Verificação de mensagens ainda não iniciada.');
  }
  const qr=data.connection?.qr;$('qr-wrap').hidden=!qr;if(qr)$('qr-img').src=qr;else $('qr-img').removeAttribute('src');
- $('connect-wa').disabled=['ready','connecting','qr'].includes(data.connection?.status);$('disconnect-wa').disabled=data.connection?.status==='disconnected';
+ $('connect-wa').disabled=['ready','connecting','qr','stopping','error'].includes(data.connection?.status);$('disconnect-wa').disabled=data.connection?.status==='stopping';$('reset-wa').disabled=data.connection?.status==='stopping';
  $('telegram-state').textContent=data.telegram?'Telegram configurado.':'Telegram opcional: informe o token e o chat ID para alertas com o painel fechado.';
  $('test-telegram').disabled=!data.telegram;
  if(initial||!dirty)fill(data.config);
@@ -70,3 +71,5 @@ all('[data-upload]').forEach(b=>b.onclick=async()=>{const k=b.dataset.upload,fil
 $('connect-wa').onclick=async()=>{try{await api({action:'connect'});await refresh();toast('Conexão iniciada. Aguarde o QR Code.')}catch(e){toast(e.message)}};
 $('disconnect-wa').onclick=async()=>{if(!confirm('Desconectar o WhatsApp e pausar o bot?'))return;try{await api({action:'disconnect'});await refresh();toast('WhatsApp desconectado.')}catch(e){toast(e.message)}};
 $('save-telegram').onclick=async()=>{try{await api({action:'telegram',token:$('telegram-token').value.trim(),chat:$('telegram-chat').value.trim()});$('telegram-token').value='';$('telegram-chat').value='';await refresh();toast('Telegram salvo.')}catch(e){toast(e.message)}};
+
+$('reset-wa').onclick=async()=>{if(!confirm('Redefinir apenas a sessão do WhatsApp? Será necessário escanear outro QR Code. Seus leads, mídias e configurações serão preservados.'))return;try{await api({action:'resetSession'});await refresh();toast('Sessão redefinida. Clique em Conectar para gerar novo QR Code.')}catch(e){toast(e.message);await refresh()}};

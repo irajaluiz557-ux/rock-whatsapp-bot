@@ -2,7 +2,7 @@ import express from 'express';
 import multer from 'multer';
 import QRCode from 'qrcode';
 import wa from 'whatsapp-web.js';
-import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,unlinkSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,unlinkSync,rmSync} from 'node:fs';
 import path from 'node:path';
 import {createHash,timingSafeEqual,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
@@ -23,6 +23,10 @@ for(const l of Object.values(state.leads)){if(l.stage==='sending'){l.stage='manu
 function save(){const tmp=DB+'.tmp';writeFileSync(tmp,JSON.stringify(state),{mode:0o600});renameSync(tmp,DB)}
 save();
 let client=null, status='disconnected', qr=null, readyAt=0, generation=0, polling=false;
+let connectionError=null, initializing=null, stopping=false, connectTimer=null;
+function clearConnectTimer(){if(connectTimer)clearTimeout(connectTimer);connectTimer=null}
+async function bounded(promise,ms){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Tempo limite de encerramento da sessão.')),ms)})])}finally{clearTimeout(timer)}}
+function pauseAutomation(){state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save()}
 const diagnosis={events:0,fallback:0,accepted:0,lastAt:null,lastReason:'Aguardando mensagem nova.',lastSource:null,pollAt:null,pollError:null};
 function diagnostic(reason,source){
   diagnosis.lastAt=Date.now();diagnosis.lastReason=reason;diagnosis.lastSource=source;
@@ -36,7 +40,7 @@ const eventCache=new Map(), sending=new Set(), outgoing=new Map();
 function remember(id){if(eventCache.has(id))return false;eventCache.set(id,Date.now());if(eventCache.size>2000)eventCache.delete(eventCache.keys().next().value);return true}
 function transition(id,stage,extra={}){const l=state.leads[id];if(!l)return;Object.assign(l,{stage,updatedAt:Date.now(),...extra});save()}
 function owns(id,run){return state.leads[id]?.stage==='sending'&&state.leads[id]?.run===run&&state.cfg.enabled&&status==='ready'}
-function info(){return {config:{...state.cfg},leads:Object.values(state.leads).sort((a,b)=>b.updatedAt-a.updatedAt),integration:status==='ready',connection:{status,qr},diagnosis:{...diagnosis},telegram:Boolean(state.telegram.token&&state.telegram.chat),media:Object.fromEntries(Object.entries(state.media).map(([k,v])=>[k,{kind:v.kind,name:v.name}]))}}
+function info(){return {config:{...state.cfg},leads:Object.values(state.leads).sort((a,b)=>b.updatedAt-a.updatedAt),integration:status==='ready',connection:{status,qr,error:connectionError},diagnosis:{...diagnosis},telegram:Boolean(state.telegram.token&&state.telegram.chat),media:Object.fromEntries(Object.entries(state.media).map(([k,v])=>[k,{kind:v.kind,name:v.name}]))}}
 async function notify(lead){const {token,chat}=state.telegram;if(!token||!chat)return false;const r=await fetch('https://api.telegram.org/bot'+token+'/sendMessage',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chat_id:chat,text:'🔔 Venda pendente — Rock\nCliente: '+(lead.name||'Sem nome')+'\nValor: R$ '+Number(lead.price).toFixed(2).replace('.',',')+'\nConfira o Pix no Rock Flow.'}),signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error('Falha no Telegram');return true}
 async function send(id,step,lead,cfg){
   let body=step.value,options;
@@ -96,25 +100,28 @@ async function incoming(m,source='evento'){
   }catch(e){if(state.leads[id]?.run===run&&state.leads[id]?.stage==='sending')transition(id,'manual',{notice:'Falha no envio. Assuma a conversa manualmente.'});console.error('Envio não concluído:',e.message)}
 }
 async function connect(){
-  if(client||['connecting','qr','ready'].includes(status))return;
+  if(stopping)throw Error('Aguarde o encerramento da sessão.');
+  if(client)throw Error('Já existe uma sessão em andamento. Desconecte ou redefina primeiro.');
   if(PASSWORD.length<16)throw Error('Configure ADMIN_PASSWORD com 16 caracteres ou mais.');
   if(process.env.RAILWAY_ENVIRONMENT&&!process.env.RAILWAY_VOLUME_MOUNT_PATH)throw Error('Anexe um volume persistente em /data antes de conectar.');
   const gen=++generation;
-  status='connecting';qr=null;
+  status='connecting';qr=null;connectionError=null;clearConnectTimer();
   const c=new Client({authStrategy:new LocalAuth({dataPath:path.join(ROOT,'session')}),puppeteer:{headless:true,executablePath:process.env.PUPPETEER_EXECUTABLE_PATH||'/usr/bin/chromium',args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage']}});
   client=c;
-  c.on('qr',async code=>{if(gen!==generation)return;status='qr';const data=await QRCode.toDataURL(code,{width:280,margin:2});if(gen===generation&&status==='qr')qr=data});
-  c.on('authenticated',()=>{if(gen===generation){status='connecting';qr=null}});
-  c.on('ready',()=>{if(gen===generation){readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;console.log('WhatsApp pronto')}});
-  const disconnected=()=>{if(gen===generation){status='disconnected';qr=null;readyAt=0;state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();client=null;c.destroy().catch(()=>{})}};
-  c.on('disconnected',disconnected);c.on('auth_failure',disconnected);
+  c.on('qr',async code=>{if(gen!==generation)return;clearConnectTimer();status='qr';const data=await QRCode.toDataURL(code,{width:280,margin:2});if(gen===generation&&status==='qr')qr=data});
+  c.on('authenticated',()=>{if(gen===generation){status='connecting';qr=null;clearConnectTimer();connectTimer=setTimeout(()=>{if(gen===generation&&status==='connecting'){status='error';connectionError='Autenticado, mas WhatsApp Web não ficou pronto. Redefina a sessão.'}},90000)}});
+  c.on('ready',()=>{if(gen===generation){clearConnectTimer();readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;connectionError=null;console.log('WhatsApp pronto')}});
+  const disconnected=(reason)=>{if(gen===generation){clearConnectTimer();status='error';connectionError=reason==='auth_failure'?'WhatsApp recusou a sessão. Redefina e escaneie novamente.':'A sessão foi interrompida. Desconecte ou redefina antes de reconectar.';qr=null;readyAt=0;pauseAutomation();console.warn('Sessão interrompida:',reason)}};
+  c.on('disconnected',()=>disconnected('disconnected'));c.on('auth_failure',()=>disconnected('auth_failure'));
   const receive=(m,source)=>{if(gen===generation)incoming(m,source).catch(e=>console.error('Evento interrompido:',e.message))};
   c.on('message',m=>receive(m,'evento'));
   // Both documented events may carry the same inbound message; remember() deduplicates.
   c.on('message_create',m=>{if(!m.fromMe)receive(m,'message_create')});
   c.on('unread_count',chat=>{if(chat?.unreadCount>0&&chat.lastMessage&&!chat.lastMessage.fromMe)receive(chat.lastMessage,'consulta')});
   c.on('message_create',m=>{if(gen!==generation||!m.fromMe||!fresh(m)||!state.leads[m.to]||sending.has(m.to)||outgoing.has(m.id?._serialized))return;const l=state.leads[m.to];if(!['paid','cancelled','manual'].includes(l.stage))transition(m.to,'manual',{notice:'Atendimento manual iniciado.'})});
-  c.initialize().catch(e=>{console.error('Conexão falhou:',e.message);disconnected()});
+  connectTimer=setTimeout(()=>{if(gen===generation&&status==='connecting'){status='error';connectionError='Não apareceu um QR Code em 90 segundos. Redefina a sessão.'}},90000);
+  const task=c.initialize().catch(e=>{console.error('Conexão falhou:',e.message);if(gen===generation){disconnected('initialize');connectionError='Não foi possível iniciar o navegador do WhatsApp. Tente redefinir a sessão.'}});
+  initializing=task;task.finally(()=>{if(initializing===task)initializing=null});
 }
 async function pollUnread(){
   if(polling||status!=='ready'||!state.cfg.enabled||!client)return;
@@ -130,7 +137,24 @@ async function pollUnread(){
   finally{polling=false}
 }
 setInterval(()=>{pollUnread()},12000).unref();
-async function disconnect(){const c=client;++generation;client=null;status='disconnected';qr=null;readyAt=0;state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();if(c){try{await c.logout()}catch{}try{await c.destroy()}catch{}}}
+async function disconnect(reset=false){
+  if(stopping)throw Error('Encerramento em andamento.');
+  stopping=true;++generation;clearConnectTimer();status='stopping';qr=null;readyAt=0;pauseAutomation();
+  const c=client,init=initializing;
+  try{
+    // Close the browser without calling logout on a partially initialized session.
+    if(c?.pupBrowser?.isConnected())await bounded(c.pupBrowser.close(),10000);
+    if(init)await bounded(init,10000);
+    // The browser may have been created while initialize() was still running.
+    if(c?.pupBrowser?.isConnected())await bounded(c.pupBrowser.close(),10000);
+    client=null;initializing=null;
+    if(reset)rmSync(path.join(ROOT,'session'),{recursive:true,force:true});
+    status='disconnected';connectionError=null;
+  }catch(e){
+    status='error';connectionError='Não foi possível encerrar o navegador com segurança. Reinicie o serviço Railway e tente novamente.';
+    throw Error(connectionError);
+  }finally{stopping=false}
+}
 const app=express();app.disable('x-powered-by');
 app.use((req,res,next)=>{
   if(req.headers.origin===ORIGIN){res.set('Access-Control-Allow-Origin',ORIGIN);res.set('Vary','Origin');res.set('Access-Control-Allow-Headers','Authorization, Content-Type');res.set('Access-Control-Allow-Methods','GET, POST, OPTIONS')}
@@ -168,6 +192,7 @@ app.post('/api',async(req,res)=>{
   const b=req.body||{};
   if(b.action==='connect'){await connect();return res.json({ok:true})}
   if(b.action==='disconnect'){await disconnect();return res.json({ok:true})}
+  if(b.action==='resetSession'){await disconnect(true);return res.json({ok:true})}
   if(b.action==='save'){
     const cfg=configFrom(b.config||{},state.cfg);
     if(cfg.enabled&&status!=='ready')return res.status(409).json({error:'Conecte o WhatsApp primeiro.'});

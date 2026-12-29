@@ -9,6 +9,7 @@ import {createHash,timingSafeEqual,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {defaults,configFrom,next,normal,matchesTrigger,timestampSeconds,freshAfter} from './lib/flow.mjs';
+import {memoryRatio,recoveryHistory,canRecover,MEMORY_HIGH} from './lib/health.mjs';
 const {Client,LocalAuth,MessageMedia}=wa;
 const exec=promisify(execFile);
 const PASSWORD=process.env.ADMIN_PASSWORD||'';
@@ -56,10 +57,12 @@ function save(){const tmp=DB+'.tmp';writeFileSync(tmp,JSON.stringify(state),{mod
 save();
 let client=null, status='disconnected', qr=null, readyAt=0, generation=0, polling=false;
 let connectionError=null, initializing=null, stopping=false, connectTimer=null;
+let recovering=false, activePoll=null, pollFailures=0, memoryWarnings=0, lastMemoryLog=0;
 function clearConnectTimer(){if(connectTimer)clearTimeout(connectTimer);connectTimer=null}
 async function bounded(promise,ms){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Tempo limite de encerramento da sessão.')),ms)})])}finally{clearTimeout(timer)}}
-function pauseAutomation(){state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();console.log('Bot pausado; ative novamente após reconectar.')}
-const diagnosis={events:0,fallback:0,accepted:0,lastAt:null,lastReason:'Aguardando mensagem nova.',lastSource:null,pollAt:null,pollError:null,pollCount:0,pollCandidates:0,received:0,sent:0};
+function handoffInterrupted(){for(const l of Object.values(state.leads))if(l.stage==='sending'){l.stage='manual';l.notice='Sessão interrompida durante o envio. Confira a conversa; não haverá reenvio automático.'}}
+function pauseAutomation(){state.cfg.enabled=false;handoffInterrupted();save();console.log('Bot pausado; ative novamente após reconectar.')}
+const diagnosis={events:0,fallback:0,accepted:0,lastAt:null,lastReason:'Aguardando mensagem nova.',lastSource:null,pollAt:null,pollError:null,pollCount:0,pollCandidates:0,received:0,sent:0,recoveries:0,memoryPercent:null};
 function diagnostic(reason,source){
   diagnosis.lastAt=Date.now();diagnosis.lastReason=reason;diagnosis.lastSource=source;
   console.log('[entrada]',source,reason);
@@ -80,11 +83,12 @@ async function sendInitialAudio(id,audioId){
   sending.add(id);
   // A timed-out request may still finish. Hold the per-contact lock until
   // the underlying send settles; never allow an ambiguous auto-retry.
-  const task=Promise.resolve().then(()=>client.sendMessage(id,body,{sendAudioAsVoice:true,waitUntilMsgSent:true})).then(m=>{
+  const sendClient=client,sendGeneration=generation;
+  const task=Promise.resolve().then(()=>sendClient.sendMessage(id,body,{sendAudioAsVoice:true,waitUntilMsgSent:true})).then(m=>{
     if(!m?.id?._serialized)throw Error('Envio não confirmado');
     outgoing.set(m.id._serialized,Date.now());
     if(outgoing.size>1000)outgoing.delete(outgoing.keys().next().value);
-  }).finally(()=>sending.delete(id));
+  }).finally(()=>{if(sendGeneration===generation)sending.delete(id)});
   await bounded(task,60000);
 }
 async function incoming(m,source='evento'){
@@ -148,7 +152,11 @@ async function connect(){
   client=c;
   c.on('qr',async code=>{if(gen!==generation)return;clearConnectTimer();status='qr';console.log('QR Code gerado (disponível no painel autenticado)');const data=await QRCode.toDataURL(code,{width:280,margin:2});if(gen===generation&&status==='qr')qr=data});
   c.on('authenticated',()=>{if(gen===generation){status='connecting';qr=null;console.log('WhatsApp autenticado; aguardando sessão pronta');clearConnectTimer();connectTimer=setTimeout(()=>{if(gen===generation&&status==='connecting'){status='error';connectionError='Autenticado, mas WhatsApp Web não ficou pronto. Redefina a sessão.'}},CONNECT_TIMEOUT+15000)}});
-  c.on('ready',()=>{if(gen===generation){clearConnectTimer();readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;connectionError=null;console.log('WhatsApp pronto; bot '+(state.cfg.enabled?'ativo':'pausado')+'; áudio '+(validAudio(state.cfg.audio)?'configurado':'ausente'));pollUnread()}});
+  c.on('ready',()=>{if(gen===generation){clearConnectTimer();readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;connectionError=null;console.log('WhatsApp pronto; bot '+(state.cfg.enabled?'ativo':'pausado')+'; áudio '+(validAudio(state.cfg.audio)?'configurado':'ausente'));
+    pollFailures=0;memoryWarnings=0;
+    c.pupPage?.once('error',()=>{if(gen===generation)recoverSession('página do Chromium interrompida').catch(()=>{})});
+    c.pupBrowser?.once('disconnected',()=>{if(gen===generation)recoverSession('navegador desconectado').catch(()=>{})});
+    pollUnread()}});
   const disconnected=(reason)=>{if(gen===generation){clearConnectTimer();status='error';connectionError=reason==='auth_failure'?'WhatsApp recusou a sessão. Redefina e escaneie novamente.':'A sessão foi interrompida. Desconecte ou redefina antes de reconectar.';qr=null;readyAt=0;pauseAutomation();console.warn('Sessão interrompida:',reason)}};
   c.on('disconnected',()=>disconnected('disconnected'));c.on('auth_failure',()=>disconnected('auth_failure'));
   const receive=(m,source)=>{if(gen===generation)incoming(m,source).catch(e=>console.error('Evento interrompido:',e.message))};
@@ -161,16 +169,71 @@ async function connect(){
   const task=c.initialize().catch(e=>{console.error('Conexão falhou:',e.message);if(gen===generation){disconnected('initialize');connectionError='Não foi possível iniciar o navegador do WhatsApp. Tente redefinir a sessão.'}});
   initializing=task;task.finally(()=>{if(initializing===task)initializing=null});
 }
+function cgroupMemoryRatio(){
+  for(const [currentFile,limitFile,statFile,key] of [
+    ['/sys/fs/cgroup/memory.current','/sys/fs/cgroup/memory.max','/sys/fs/cgroup/memory.stat','inactive_file'],
+    ['/sys/fs/cgroup/memory/memory.usage_in_bytes','/sys/fs/cgroup/memory/memory.limit_in_bytes','/sys/fs/cgroup/memory/memory.stat','total_inactive_file']
+  ]){
+    try{
+      const current=Number(readFileSync(currentFile,'utf8').trim()),limit=Number(readFileSync(limitFile,'utf8').trim());
+      const stats=readFileSync(statFile,'utf8').split('\n').map(line=>line.split(/\s+/));
+      const inactive=Number(stats.find(x=>x[0]===key)?.[1]||0);
+      const ratio=memoryRatio(current,inactive,limit);if(ratio!==null)return ratio;
+    }catch{}
+  }
+  return null;
+}
+async function recoverSession(reason){
+  if(recovering||stopping||status!=='ready'||!state.cfg.enabled)return;
+  const now=Date.now();state.recoveryHistory=recoveryHistory(state.recoveryHistory,now);
+  if(!canRecover(state.recoveryHistory,now)){
+    pauseAutomation();status='error';connectionError='Limite de reconexões automáticas atingido. Confira o serviço; desconecte e reconecte sem redefinir a sessão.';
+    diagnostic('Recuperações repetidas: bot pausado para sua segurança.','saúde');return;
+  }
+  recovering=true;state.recoveryHistory.push(now);diagnosis.recoveries++;
+  handoffInterrupted();save();
+  console.warn('Recuperação automática da sessão: '+reason);
+  try{
+    // Preserve the WhatsApp profile, audio and the user's active/paused setting.
+    await disconnect(false,true);
+    await connect();
+    console.log('Reconexão automática iniciada; aguardando WhatsApp pronto.');
+  }catch(e){
+    console.error('Não foi possível reciclar o navegador; reinicialização controlada do serviço.');
+    // The existing Railway On Failure policy can relaunch this container.
+    // Budget is persisted to prevent a restart loop. Never clear /data.
+    handoffInterrupted();save();
+    process.exit(1);
+  }finally{recovering=false}
+}
+function monitorMemory(){
+  if(status!=='ready'||!state.cfg.enabled||recovering||stopping){memoryWarnings=0;return}
+  const ratio=cgroupMemoryRatio();
+  if(ratio===null)return;
+  diagnosis.memoryPercent=Math.round(ratio*100);
+  if(ratio<MEMORY_HIGH){memoryWarnings=0;return}
+  memoryWarnings++;
+  if(Date.now()-lastMemoryLog>60000){lastMemoryLog=Date.now();console.warn('Memória do serviço elevada: '+diagnosis.memoryPercent+'%')}
+  if(memoryWarnings>=2&&sending.size===0)recoverSession('pressão sustentada de memória').catch(()=>{});
+}
+setInterval(monitorMemory,20000).unref();
+
 let lastPollLog=0;
 async function pollUnread(){
-  if(polling||status!=='ready'||!client)return;
+  if(polling||recovering||status!=='ready'||!client)return;
   polling=true;const c=client,gen=generation;
   try{
     // When paused, display that the session is connected without scanning messages.
     if(!state.cfg.enabled){diagnosis.pollError='Bot pausado. Ative para receber mensagens novas.';return}
-    const chats=await bounded(c.getChats(),15000);
+    // Do not stack fresh getChats calls behind a stuck browser evaluation.
+    if(!activePoll){
+      const task=Promise.resolve().then(()=>c.getChats());
+      activePoll=task;
+      task.finally(()=>{if(activePoll===task)activePoll=null}).catch(()=>{});
+    }
+    const chats=await bounded(activePoll,15000);
     if(gen!==generation||status!=='ready'||!state.cfg.enabled)return;
-    diagnosis.pollAt=Date.now();diagnosis.pollError=null;diagnosis.pollCount++;
+    diagnosis.pollAt=Date.now();diagnosis.pollError=null;diagnosis.pollCount++;pollFailures=0;
     const cutoff=Math.max(readyAt*1000,state.cfg.enabledAt||0);
     const recent=chats.filter(x=>!x.isGroup&&privateChat(x.id?._serialized)&&freshAfter(x.lastMessage?.timestamp??x.timestamp,cutoff))
       .sort((a,b)=>Number(b.lastMessage?.timestamp??b.timestamp)-Number(a.lastMessage?.timestamp??a.timestamp)).slice(0,20);
@@ -185,13 +248,19 @@ async function pollUnread(){
       incoming(m,'consulta').catch(e=>console.error('Consulta interrompida:',e.message));
     }
     if(Date.now()-lastPollLog>60000){lastPollLog=Date.now();console.log('Verificação ativa; conversas recentes: '+recent.length+'; entradas aceitas: '+diagnosis.accepted+'; áudios enviados: '+diagnosis.sent)}
-  }catch(e){diagnosis.pollError='Não foi possível verificar novas mensagens.';if(Date.now()-lastPollLog>30000){lastPollLog=Date.now();console.warn('Falha na verificação de mensagens:',e.message)}}
-  finally{polling=false}
+  }catch(e){
+    if(gen!==generation)return;
+    pollFailures++;diagnosis.pollError='Verificação sem resposta ('+pollFailures+'/2).';
+    console.warn('WhatsApp sem resposta na verificação; falhas seguidas: '+pollFailures);
+    if(pollFailures>=2)recoverSession('verificação de mensagens travada').catch(()=>{});
+  }finally{if(gen===generation)polling=false}
 }
-setInterval(()=>{pollUnread()},12000).unref();
-async function disconnect(reset=false){
+setInterval(()=>{pollUnread()},30000).unref();
+async function disconnect(reset=false,preserveAutomation=false){
   if(stopping)throw Error('Encerramento em andamento.');
-  stopping=true;++generation;clearConnectTimer();status='stopping';qr=null;readyAt=0;pauseAutomation();
+  stopping=true;++generation;clearConnectTimer();status='stopping';qr=null;readyAt=0;
+  activePoll=null;polling=false;pollFailures=0;memoryWarnings=0;
+  if(preserveAutomation){handoffInterrupted();save()}else pauseAutomation();
   const c=client,init=initializing;
   try{
     // Close the browser without calling logout on a partially initialized session.
@@ -199,7 +268,7 @@ async function disconnect(reset=false){
     if(init)await bounded(init,10000);
     // The browser may have been created while initialize() was still running.
     if(c?.pupBrowser?.isConnected())await bounded(c.pupBrowser.close(),10000);
-    client=null;initializing=null;
+    client=null;initializing=null;sending.clear();
     if(reset)rmSync(SESSION,{recursive:true,force:true});
     status='disconnected';connectionError=null;
   }catch(e){

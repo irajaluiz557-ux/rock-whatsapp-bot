@@ -5,7 +5,7 @@ WORKDIR /app
 COPY railway/package.json ./package.json
 RUN npm install --omit=dev --ignore-scripts
 COPY railway/server.mjs ./server.mjs
-COPY lib/flow.mjs ./lib/flow.mjs
+COPY lib/flow.mjs lib/health.mjs ./lib/
 COPY public ./public
 EXPOSE 8080
 ENTRYPOINT ["/usr/bin/tini","--"]

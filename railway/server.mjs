@@ -8,7 +8,7 @@ import {hostname} from 'node:os';
 import {createHash,timingSafeEqual,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {defaults,configFrom,next,expand,normal,matchesTrigger,timestampSeconds,freshAfter} from './lib/flow.mjs';
+import {defaults,configFrom,next,normal,matchesTrigger,timestampSeconds,freshAfter} from './lib/flow.mjs';
 const {Client,LocalAuth,MessageMedia}=wa;
 const exec=promisify(execFile);
 const PASSWORD=process.env.ADMIN_PASSWORD||'';
@@ -43,7 +43,15 @@ const DB=path.join(ROOT,'rock.json');
 function load(){if(!existsSync(DB))return {cfg:{...defaults,initialMin:4,initialMax:7,mediaDelay:3},leads:{},telegram:{},media:{}};return JSON.parse(readFileSync(DB,'utf8'))}
 const state=load();
 state.cfg={...defaults,...state.cfg}; state.telegram??={};state.media??={};
-for(const l of Object.values(state.leads)){if(l.stage==='sending'){l.stage='manual';l.notice='Serviço reiniciado durante o envio; assuma manualmente.'}}
+// Preserve sales, previous records and session; close all legacy automatic steps.
+for(const l of Object.values(state.leads)){
+  if(['sending','name','intro','offer'].includes(l.stage)){
+    l.stage='manual';l.notice='Atendimento manual — automação somente para o primeiro áudio de novos leads.';
+  }
+}
+function validAudio(id){const file=state.media[id];return Boolean(file?.kind==='audio'&&existsSync(path.join(MEDIA,file.file)))}
+if(state.cfg.enabled&&!validAudio(state.cfg.audio)){state.cfg.enabled=false;console.warn('Bot pausado: configure um áudio válido.')}
+
 function save(){const tmp=DB+'.tmp';writeFileSync(tmp,JSON.stringify(state),{mode:0o600});renameSync(tmp,DB)}
 save();
 let client=null, status='disconnected', qr=null, readyAt=0, generation=0, polling=false;
@@ -66,13 +74,16 @@ function transition(id,stage,extra={}){const l=state.leads[id];if(!l)return;Obje
 function owns(id,run){return state.leads[id]?.stage==='sending'&&state.leads[id]?.run===run&&state.cfg.enabled&&status==='ready'}
 function info(){return {config:{...state.cfg},leads:Object.values(state.leads).sort((a,b)=>b.updatedAt-a.updatedAt),integration:status==='ready',connection:{status,qr,error:connectionError},diagnosis:{...diagnosis},telegram:Boolean(state.telegram.token&&state.telegram.chat),media:Object.fromEntries(Object.entries(state.media).map(([k,v])=>[k,{kind:v.kind,name:v.name}]))}}
 async function notify(lead){const {token,chat}=state.telegram;if(!token||!chat)return false;const r=await fetch('https://api.telegram.org/bot'+token+'/sendMessage',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chat_id:chat,text:'🔔 Venda pendente — Rock\nCliente: '+(lead.name||'Sem nome')+'\nValor: R$ '+Number(lead.price).toFixed(2).replace('.',',')+'\nConfira o Pix no Rock Flow.'}),signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error('Falha no Telegram');return true}
-async function send(id,step,lead,cfg){
-  let body=step.value,options;
-  if(step.type==='text')body=expand(body,{...cfg,price:lead.price},lead);
-  else {const file=state.media[body];if(!file||file.kind!==step.type||!existsSync(path.join(MEDIA,file.file)))throw Error('Mídia ausente');body=MessageMedia.fromFilePath(path.join(MEDIA,file.file));if(step.type==='audio')options={sendAudioAsVoice:true}}
+async function sendInitialAudio(id,audioId){
+  if(!validAudio(audioId))throw Error('Áudio ausente');
+  const body=MessageMedia.fromFilePath(path.join(MEDIA,state.media[audioId].file));
   sending.add(id);
-  try{const m=await client.sendMessage(id,body,options);if(m?.id?._serialized)outgoing.set(m.id._serialized,Date.now());if(outgoing.size>1000)outgoing.delete(outgoing.keys().next().value)}
-  finally{sending.delete(id)}
+  try{
+    const m=await client.sendMessage(id,body,{sendAudioAsVoice:true,waitUntilMsgSent:true});
+    if(!m?.id?._serialized)throw Error('Envio não confirmado');
+    outgoing.set(m.id._serialized,Date.now());
+    if(outgoing.size>1000)outgoing.delete(outgoing.keys().next().value);
+  }finally{sending.delete(id)}
 }
 async function incoming(m,source='evento'){
   if(!m||m.fromMe)return;
@@ -84,6 +95,7 @@ async function incoming(m,source='evento'){
   if(!remember(messageId))return;
   if(source==='consulta')diagnosis.fallback++;else diagnosis.events++;
   if(!state.cfg.enabled){diagnostic('Bot pausado. Ignorada.',source);return}
+  if(!validAudio(state.cfg.audio)){diagnostic('Áudio não configurado. Ignorada.',source);return}
   if(!freshAfter(m.timestamp,state.cfg.enabledAt||0)){diagnostic('Mensagem anterior à ativação. Ignorada.',source);return}
   const old=state.leads[id], cfg={...state.cfg};
   const text=m.type==='chat'||m.type==='text'?normal(m.body):'';
@@ -106,21 +118,18 @@ async function incoming(m,source='evento'){
     if(!old){
       m.getContact().then(contact=>{if(/^\d{7,20}$/.test(contact.number||'')&&state.leads[id]===lead){lead.phone=contact.number;save()}}).catch(()=>{})
     }
-    for(let i=0;i<plan.steps.length;i++){
-      const step=plan.steps[i];
-      if(!old&&i===0)await delay(cfg.initialMin,cfg.initialMax);
-      else if(i>0&&plan.steps[i-1].type==='audio')await delay(cfg.mediaDelay);
-      else await delay(cfg.replyMin,cfg.replyMax);
-      if(!owns(id,run))return;
-      if(step.type==='audio'&&!old){
-        let chat;try{chat=await m.getChat();await chat.sendStateRecording()}catch{}
-        try{await delay(12,15);if(!owns(id,run))return;await send(id,step,lead,cfg)}
-        finally{try{await chat?.clearState()}catch{}}
-      }else await send(id,step,lead,cfg);
-    }
+    // Defense in depth: no automatic text, offer, video or Pix can be sent.
+    if(old||plan.steps.length!==1||plan.steps[0].type!=='audio')throw Error('Plano automático inválido');
+    await delay(cfg.initialMin,cfg.initialMax);
     if(!owns(id,run))return;
-    transition(id,plan.stage,plan.stage==='pending'?{pendingAt:Date.now(),notice:'Pix enviado. Aguardando confirmação.'}:{});
-    if(plan.stage==='pending'&&cfg.notifications)try{await notify(lead)}catch{if(state.leads[id]?.stage==='pending')transition(id,'pending',{notice:'Pix enviado; alerta Telegram não entregue.'})}
+    let chat;try{chat=await m.getChat();await chat.sendStateRecording()}catch{}
+    try{
+      await delay(12,15);
+      if(!owns(id,run))return;
+      await sendInitialAudio(id,plan.steps[0].value);
+      if(owns(id,run))transition(id,'manual',{notice:'Áudio inicial enviado. Continue o atendimento manualmente.'});
+      console.log('Áudio inicial enviado; atendimento manual.');
+    }finally{try{await chat?.clearState()}catch{}}
   }catch(e){if(state.leads[id]?.run===run&&state.leads[id]?.stage==='sending')transition(id,'manual',{notice:'Falha no envio. Assuma a conversa manualmente.'});console.error('Envio não concluído:',e.message)}
 }
 async function connect(){
@@ -275,7 +284,7 @@ app.post('/api',async(req,res)=>{
   if(b.action==='save'){
     const cfg=configFrom(b.config||{},state.cfg);
     if(cfg.enabled&&status!=='ready')return res.status(409).json({error:'Conecte o WhatsApp primeiro.'});
-    for(const k of ['audio','video'])if(cfg[k]&&state.media[cfg[k]]?.kind!==k)return res.status(400).json({error:'Envie a mídia pelo painel e salve o ID gerado.'});
+    if(cfg.audio&&!validAudio(cfg.audio))return res.status(400).json({error:'Envie o áudio pelo painel e salve o ID gerado.'});
     state.cfg=cfg;if(!cfg.enabled)for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();return res.json({config:cfg})
   }
   if(b.action==='lead'&&typeof b.id==='string'&&Object.hasOwn(state.leads,b.id)&&['paid','manual','cancelled','pending'].includes(b.stage)){

@@ -10,26 +10,24 @@ test('ignora qualquer contato que não use o gatilho exato',()=>{
  assert.equal(next(null,msg(cfg.trigger,now-360000),cfg,now),null);
  assert.equal(next(null,msg(cfg.trigger,now-6000),cfg,now),null);
 });
-test('fluxo de venda, áudio e vídeo, só com confirmação',()=>{
- const a=next(null,msg(cfg.trigger),cfg,now);assert.equal(a.stage,'name');assert.deepEqual(a.steps.map(x=>x.type),['audio','text']);
- assert.equal(next({stage:'name'},msg(cfg.trigger),cfg,now),null);
- const b=next({stage:'name'},msg('Carlos'),cfg,now);assert.equal(b.name,'Carlos');assert.equal(b.stage,'intro');assert.deepEqual(b.steps.map(x=>x.type),['text','video','text']);
- const c=next({stage:'intro'},msg('Sim'),cfg,now);assert.equal(c.stage,'offer');
- const d=next({stage:'offer'},msg('Pode'),cfg,now);assert.equal(d.stage,'pending');assert.match(expand(d.steps[0].value,cfg,{name:'Carlos'}),/chave-exemplo/);
- assert.equal(next({stage:'pending'},msg('Sim'),cfg,now),null);
+test('somente uma nota de voz e atendimento manual',()=>{
+ const a=next(null,msg(cfg.trigger),cfg,now);
+ assert.equal(a.stage,'manual');assert.deepEqual(a.steps,[{type:'audio',value:cfg.audio}]);
+ for(const stage of ['manual','name','intro','offer','pending','paid','cancelled','sending']){
+   for(const text of [cfg.trigger,'Carlos','Sim','Pode','Qual o Pix?'])assert.equal(next({stage},msg(text),cfg,now),null);
+ }
+ assert.equal(next(null,msg(cfg.trigger),{...cfg,audio:''},now),null);
+ assert.equal(next(null,{...msg(cfg.trigger),type:'audio'},cfg,now),null);
 });
-test('recusa cancela, respostas não previstas vão para manual',()=>{
- assert.equal(next({stage:'offer'},msg('Não quero'),cfg,now).stage,'cancelled');
- assert.equal(next({stage:'offer'},msg('Quanto custa?'),cfg,now).stage,'manual');
- assert.equal(next({stage:'sending'},msg('Sim'),cfg,now),null);
- assert.equal(next({stage:'sending'},msg('Pare'),cfg,now).stage,'cancelled');
- assert.equal(next({stage:'paid'},msg(cfg.trigger),cfg,now),null);
+test('recusa cancela uma nota de voz ainda em preparação',()=>{
+ assert.deepEqual(next({stage:'sending'},msg('Pare'),cfg,now),{stage:'cancelled',steps:[]});
+ assert.equal(next({stage:'manual'},msg('Não quero'),cfg,now),null);
 });
-test('configuração exige Pix e preserva gatilho',()=>{
+test('configuração exige áudio, sem exigir Pix',()=>{
  assert.throws(()=>configFrom({enabled:true},defaults));
- const c=configFrom({enabled:true,pix:'teste',initialMin:10,initialMax:2},defaults);
+ const c=configFrom({enabled:true,audio:'123456',pix:'',initialMin:10,initialMax:2},defaults);
  assert.equal(c.initialMax,10);assert.ok(c.enabledAt>0);
- assert.throws(()=>configFrom({audio:'http://x.com/audio.mp3'},defaults));
+ assert.equal(c.pix,'');assert.throws(()=>configFrom({audio:'http://x.com/audio.mp3'},defaults));
 });
 test('assinatura e comparação de segurança',()=>{
  const sig=signature('payload','secret');assert.ok(verify('payload',sig,'secret'));assert.ok(!verify('other',sig,'secret'));assert.ok(!verify('payload',sig,''));assert.ok(!same('',''));
@@ -40,7 +38,7 @@ test('gatilho aceita apenas diferenças invisíveis de apresentação',()=>{
   assert.equal(matchesTrigger(variant,cfg.trigger),true);
   assert.equal(matchesTrigger(cfg.trigger.replace('R$10','R$11'),cfg.trigger),false);
   assert.equal(matchesTrigger('Oi',cfg.trigger),false);
-  assert.equal(next(null,msg(variant),cfg,now).stage,'name');
+  assert.equal(next(null,msg(variant),cfg,now).stage,'manual');
 });
 test('timestamp string/milissegundos e rejeição de histórico',()=>{
   assert.equal(timestampSeconds(String(Math.floor(now/1000))),Math.floor(now/1000));

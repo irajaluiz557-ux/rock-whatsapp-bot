@@ -1,7 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id), all=s=>[...document.querySelectorAll(s)];
 let backend='',password='', snapshot=null, dirty=false, timer=null, seenPending=new Set(), firstLoad=true;
-const fmt=new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}), stages={name:'Aguardando nome',intro:'Aguardando resposta',offer:'Oferta enviada',sending:'Enviando',pending:'Pix pendente',paid:'Confirmado',manual:'Atendimento manual',cancelled:'Cancelado'};
+const fmt=new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}), stages={name:'Aguardando nome',intro:'Aguardando resposta',offer:'Oferta enviada',sending:'Enviando',pending:'Pix pendente',paid:'Confirmado',manual:'Atendimento manual',rearmed:'Aguardando novo teste',cancelled:'Cancelado'};
 async function api(body){
   const opts={headers:{Authorization:'Bearer '+password},cache:'no-store'};
   if(body!==undefined){opts.method='POST';if(body instanceof FormData)opts.body=body;else{opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body)}}
@@ -29,6 +29,7 @@ function row(lead){
  if(lead.stage==='pending'){const b=elem('button','Confirmar Pix','primary');b.onclick=async()=>{if(confirm('Você conferiu que o valor realmente caiu na sua conta?'))await leadAction(lead.id,'paid')};buttons.append(b)}
  if(!['paid','manual','cancelled'].includes(lead.stage)){const b=elem('button','Assumir','secondary');b.onclick=()=>leadAction(lead.id,'manual');buttons.append(b)}
  if(lead.stage==='manual'){const b=elem('button','Marcar pendente','secondary');b.onclick=()=>leadAction(lead.id,'pending');buttons.append(b)}
+ if(['manual','cancelled'].includes(lead.stage)){const b=elem('button','Liberar novo teste','secondary');b.onclick=async()=>{if(!confirm('Liberar apenas este contato? O áudio só será enviado se ele mandar novamente o gatilho, após a liberação.'))return;try{await api({action:'rearm',id:lead.id});await refresh();toast('Teste liberado. Envie novamente a mensagem de entrada.')}catch(e){toast(e.message)}};buttons.append(b)}
  r.append(buttons);return r;
 }
 function renderList(target,items,empty){const d=$(target);d.replaceChildren();if(!items.length)d.append(elem('p',empty,'empty'));else items.forEach(x=>d.append(row(x)))}
@@ -41,7 +42,7 @@ function render(data,initial=false){
  $('integration-info').textContent={ready:'WhatsApp conectado.',qr:'Escaneie o QR Code abaixo.',connecting:'Iniciando sessão. Aguarde alguns segundos.',disconnected:'WhatsApp desconectado.',stopping:'Encerrando sessão...',error:'Sessão com erro.'}[data.connection?.status]||'Aguardando conexão.';
  if(data.connection?.error)$('integration-info').textContent+=' '+data.connection.error;
  const d=data.diagnosis;if(d){
-   $('diagnostic-count').textContent='Eventos: '+d.events+' • Mensagens recuperadas: '+d.fallback+' • Aceitas: '+d.accepted;
+   $('diagnostic-count').textContent='Eventos: '+d.events+' • Recuperadas: '+d.fallback+' • Aceitas: '+d.accepted+' • Áudios enviados: '+(d.sent||0);
    $('diagnostic-last').textContent=d.lastReason+(d.lastAt?' — '+new Date(d.lastAt).toLocaleTimeString('pt-BR'):'');
    $('diagnostic-poll').textContent=d.pollError||(d.pollAt?'Última verificação: '+new Date(d.pollAt).toLocaleTimeString('pt-BR'):'Verificação de mensagens ainda não iniciada.');
  }
@@ -69,7 +70,7 @@ $('enable-notify').onclick=allowNotifications;$('notify-settings').onclick=allow
 all('[data-upload]').forEach(b=>b.onclick=async()=>{const k=b.dataset.upload,file=$(k+'-upload').files[0];if(!file){toast('Escolha um arquivo.');return}if(file.size>20*1024*1024){toast('Limite de 20 MB. Comprima o arquivo.');return}b.disabled=true;try{const fd=new FormData();fd.append('file',file);const r=await api(fd);$('flow-form').elements.namedItem(k).value=r.media.id;dirty=true;$('edit-status').textContent='Mídia carregada. Salve o fluxo.';toast('Mídia carregada no servidor.')}catch(e){toast(e.message)}finally{b.disabled=false}});
 
 $('connect-wa').onclick=async()=>{try{await api({action:'connect'});await refresh();toast('Conexão iniciada. Aguarde o QR Code.')}catch(e){toast(e.message)}};
-$('disconnect-wa').onclick=async()=>{if(!confirm('Desconectar o WhatsApp e pausar o bot?'))return;try{await api({action:'disconnect'});await refresh();toast('WhatsApp desconectado.')}catch(e){toast(e.message)}};
+$('disconnect-wa').onclick=async()=>{if(!confirm('Desconectar o WhatsApp e pausar o bot?'))return;try{await api({action:'disconnect'});await refresh();toast('WhatsApp desconectado. O bot foi pausado.')}catch(e){toast(e.message)}};
 $('save-telegram').onclick=async()=>{try{await api({action:'telegram',token:$('telegram-token').value.trim(),chat:$('telegram-chat').value.trim()});$('telegram-token').value='';$('telegram-chat').value='';await refresh();toast('Telegram salvo.')}catch(e){toast(e.message)}};
 
-$('reset-wa').onclick=async()=>{if(!confirm('Redefinir apenas a sessão do WhatsApp? Será necessário escanear outro QR Code. Seus leads, mídias e configurações serão preservados.'))return;try{await api({action:'resetSession'});await refresh();toast('Sessão redefinida. Clique em Conectar para gerar novo QR Code.')}catch(e){toast(e.message);await refresh()}};
+$('reset-wa').onclick=async()=>{if(!confirm('Redefinir apenas a sessão do WhatsApp? Será necessário escanear outro QR Code. Seus leads, mídias e configurações serão preservados.'))return;try{await api({action:'resetSession'});await refresh();toast('Sessão redefinida. Conecte novamente e clique em Ativar bot.')}catch(e){toast(e.message);await refresh()}};

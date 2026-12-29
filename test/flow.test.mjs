@@ -48,3 +48,11 @@ test('timestamp string/milissegundos e rejeição de histórico',()=>{
   assert.equal(freshAfter(now+120000,now-5000,now),false);
   assert.equal(freshAfter(String(Math.floor(now/1000)),now-5000,now),true);
 });
+
+test('rearmar um contato requer uma nova mensagem exata após a liberação',()=>{
+ const l={stage:'rearmed',rearmedAt:now-3000};
+ assert.equal(next(l,msg(cfg.trigger,now-4000),cfg,now),null);
+ assert.equal(next(l,msg('Oi'),cfg,now),null);
+ assert.deepEqual(next(l,msg(cfg.trigger),cfg,now),{stage:'manual',steps:[{type:'audio',value:cfg.audio}]});
+ assert.equal(next({stage:'manual'},msg(cfg.trigger),cfg,now),null);
+});

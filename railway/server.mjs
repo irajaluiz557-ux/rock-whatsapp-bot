@@ -58,8 +58,8 @@ let client=null, status='disconnected', qr=null, readyAt=0, generation=0, pollin
 let connectionError=null, initializing=null, stopping=false, connectTimer=null;
 function clearConnectTimer(){if(connectTimer)clearTimeout(connectTimer);connectTimer=null}
 async function bounded(promise,ms){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Tempo limite de encerramento da sessão.')),ms)})])}finally{clearTimeout(timer)}}
-function pauseAutomation(){state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save()}
-const diagnosis={events:0,fallback:0,accepted:0,lastAt:null,lastReason:'Aguardando mensagem nova.',lastSource:null,pollAt:null,pollError:null};
+function pauseAutomation(){state.cfg.enabled=false;for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();console.log('Bot pausado; ative novamente após reconectar.')}
+const diagnosis={events:0,fallback:0,accepted:0,lastAt:null,lastReason:'Aguardando mensagem nova.',lastSource:null,pollAt:null,pollError:null,pollCount:0,pollCandidates:0,received:0,sent:0};
 function diagnostic(reason,source){
   diagnosis.lastAt=Date.now();diagnosis.lastReason=reason;diagnosis.lastSource=source;
   console.log('[entrada]',source,reason);
@@ -78,15 +78,18 @@ async function sendInitialAudio(id,audioId){
   if(!validAudio(audioId))throw Error('Áudio ausente');
   const body=MessageMedia.fromFilePath(path.join(MEDIA,state.media[audioId].file));
   sending.add(id);
-  try{
-    const m=await client.sendMessage(id,body,{sendAudioAsVoice:true,waitUntilMsgSent:true});
+  // A timed-out request may still finish. Hold the per-contact lock until
+  // the underlying send settles; never allow an ambiguous auto-retry.
+  const task=Promise.resolve().then(()=>client.sendMessage(id,body,{sendAudioAsVoice:true,waitUntilMsgSent:true})).then(m=>{
     if(!m?.id?._serialized)throw Error('Envio não confirmado');
     outgoing.set(m.id._serialized,Date.now());
     if(outgoing.size>1000)outgoing.delete(outgoing.keys().next().value);
-  }finally{sending.delete(id)}
+  }).finally(()=>sending.delete(id));
+  await bounded(task,60000);
 }
 async function incoming(m,source='evento'){
-  if(!m||m.fromMe)return;
+  if(!m||m.fromMe||m.id?.fromMe)return;
+  diagnosis.received++;
   const id=typeof m.from==='string'?m.from:m.from?._serialized;
   if(!privateChat(id))return;
   if(!fresh(m)){if(source!=='consulta')diagnostic('Mensagem antiga, data inválida ou sessão não pronta. Ignorada.',source);return} // no history replay, including fallback
@@ -97,12 +100,12 @@ async function incoming(m,source='evento'){
   if(!state.cfg.enabled){diagnostic('Bot pausado. Ignorada.',source);return}
   if(!validAudio(state.cfg.audio)){diagnostic('Áudio não configurado. Ignorada.',source);return}
   if(!freshAfter(m.timestamp,state.cfg.enabledAt||0)){diagnostic('Mensagem anterior à ativação. Ignorada.',source);return}
-  const old=state.leads[id], cfg={...state.cfg};
+  const old=state.leads[id], originalStage=old?.stage, cfg={...state.cfg};
   const text=m.type==='chat'||m.type==='text'?normal(m.body):'';
   const type=m.type==='chat'||m.type==='text'?'text':m.type;
   const plan=next(old,{type,timestamp:timestampSeconds(m.timestamp),text:{body:text}},cfg);
   if(!plan){
-    diagnostic(!old?'Texto diferente do gatilho configurado. Ignorada.':'Etapa sem avanço automático. Ignorada.',source);
+    diagnostic(!old?'Texto diferente do gatilho configurado. Ignorada.':old.stage==='manual'?'Lead já atendido. Para testar de novo, libere um novo teste neste lead.':'Etapa sem avanço automático. Ignorada.',source);
     return;
   }
   if(!old){ // exact opt-in phrase, except invisible presentation differences.
@@ -119,18 +122,18 @@ async function incoming(m,source='evento'){
       m.getContact().then(contact=>{if(/^\d{7,20}$/.test(contact.number||'')&&state.leads[id]===lead){lead.phone=contact.number;save()}}).catch(()=>{})
     }
     // Defense in depth: no automatic text, offer, video or Pix can be sent.
-    if(old||plan.steps.length!==1||plan.steps[0].type!=='audio')throw Error('Plano automático inválido');
-    await delay(cfg.initialMin,cfg.initialMax);
+    if((old&&originalStage!=='rearmed')||plan.steps.length!==1||plan.steps[0].type!=='audio')throw Error('Plano automático inválido');
     if(!owns(id,run))return;
-    let chat;try{chat=await m.getChat();await chat.sendStateRecording()}catch{}
+    // Presence is optional; it must never prevent delivering the voice note.
+    let chat;try{chat=await bounded(m.getChat(),2000);await bounded(chat.sendStateRecording(),2000)}catch{}
     try{
-      await delay(12,15);
+      await delay(cfg.initialMin,cfg.initialMax);
       if(!owns(id,run))return;
       await sendInitialAudio(id,plan.steps[0].value);
       if(owns(id,run))transition(id,'manual',{notice:'Áudio inicial enviado. Continue o atendimento manualmente.'});
-      console.log('Áudio inicial enviado; atendimento manual.');
-    }finally{try{await chat?.clearState()}catch{}}
-  }catch(e){if(state.leads[id]?.run===run&&state.leads[id]?.stage==='sending')transition(id,'manual',{notice:'Falha no envio. Assuma a conversa manualmente.'});console.error('Envio não concluído:',e.message)}
+      diagnosis.sent++;diagnostic('Áudio inicial enviado; atendimento manual.',source);
+    }finally{try{if(chat)await bounded(chat.clearState(),2000)}catch{}}
+  }catch(e){if(state.leads[id]?.run===run&&state.leads[id]?.stage==='sending')transition(id,'manual',{notice:'Falha no envio. Assuma a conversa manualmente.'});diagnostic('Falha ao enviar áudio; confira a conversa antes de rearmar.',source);console.error('Envio não concluído:',e.message)}
 }
 async function connect(){
   if(stopping)throw Error('Aguarde o encerramento da sessão.');
@@ -145,7 +148,7 @@ async function connect(){
   client=c;
   c.on('qr',async code=>{if(gen!==generation)return;clearConnectTimer();status='qr';console.log('QR Code gerado (disponível no painel autenticado)');const data=await QRCode.toDataURL(code,{width:280,margin:2});if(gen===generation&&status==='qr')qr=data});
   c.on('authenticated',()=>{if(gen===generation){status='connecting';qr=null;console.log('WhatsApp autenticado; aguardando sessão pronta');clearConnectTimer();connectTimer=setTimeout(()=>{if(gen===generation&&status==='connecting'){status='error';connectionError='Autenticado, mas WhatsApp Web não ficou pronto. Redefina a sessão.'}},CONNECT_TIMEOUT+15000)}});
-  c.on('ready',()=>{if(gen===generation){clearConnectTimer();readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;connectionError=null;console.log('WhatsApp pronto')}});
+  c.on('ready',()=>{if(gen===generation){clearConnectTimer();readyAt=Math.floor(Date.now()/1000);status='ready';qr=null;connectionError=null;console.log('WhatsApp pronto; bot '+(state.cfg.enabled?'ativo':'pausado')+'; áudio '+(validAudio(state.cfg.audio)?'configurado':'ausente'));pollUnread()}});
   const disconnected=(reason)=>{if(gen===generation){clearConnectTimer();status='error';connectionError=reason==='auth_failure'?'WhatsApp recusou a sessão. Redefina e escaneie novamente.':'A sessão foi interrompida. Desconecte ou redefina antes de reconectar.';qr=null;readyAt=0;pauseAutomation();console.warn('Sessão interrompida:',reason)}};
   c.on('disconnected',()=>disconnected('disconnected'));c.on('auth_failure',()=>disconnected('auth_failure'));
   const receive=(m,source)=>{if(gen===generation)incoming(m,source).catch(e=>console.error('Evento interrompido:',e.message))};
@@ -158,17 +161,31 @@ async function connect(){
   const task=c.initialize().catch(e=>{console.error('Conexão falhou:',e.message);if(gen===generation){disconnected('initialize');connectionError='Não foi possível iniciar o navegador do WhatsApp. Tente redefinir a sessão.'}});
   initializing=task;task.finally(()=>{if(initializing===task)initializing=null});
 }
+let lastPollLog=0;
 async function pollUnread(){
-  if(polling||status!=='ready'||!state.cfg.enabled||!client)return;
+  if(polling||status!=='ready'||!client)return;
   polling=true;const c=client,gen=generation;
   try{
-    const chats=await c.getChats();
+    // When paused, display that the session is connected without scanning messages.
+    if(!state.cfg.enabled){diagnosis.pollError='Bot pausado. Ative para receber mensagens novas.';return}
+    const chats=await bounded(c.getChats(),15000);
     if(gen!==generation||status!=='ready'||!state.cfg.enabled)return;
-    diagnosis.pollAt=Date.now();diagnosis.pollError=null;
-    for(const chat of chats.filter(x=>x.unreadCount>0&&!x.isGroup&&x.lastMessage&&!x.lastMessage.fromMe&&privateChat(x.lastMessage.from)&&fresh(x.lastMessage)).slice(0,12)){
-      incoming(chat.lastMessage,'consulta').catch(e=>console.error('Consulta interrompida:',e.message));
+    diagnosis.pollAt=Date.now();diagnosis.pollError=null;diagnosis.pollCount++;
+    const cutoff=Math.max(readyAt*1000,state.cfg.enabledAt||0);
+    const recent=chats.filter(x=>!x.isGroup&&privateChat(x.id?._serialized)&&freshAfter(x.lastMessage?.timestamp??x.timestamp,cutoff))
+      .sort((a,b)=>Number(b.lastMessage?.timestamp??b.timestamp)-Number(a.lastMessage?.timestamp??a.timestamp)).slice(0,20);
+    diagnosis.pollCandidates=recent.length;
+    // Only the latest message of recent private chats; reading the chat must not
+    // make a new opt-in invisible. No replay or scan of older messages.
+    for(const chat of recent){
+      let m=chat.lastMessage;
+      if(!m&&gen===generation){try{const latest=await bounded(chat.fetchMessages({limit:1}),2500);m=latest?.[0]}catch{}}
+      if(gen!==generation||status!=='ready'||!state.cfg.enabled)return;
+      if(!m||m.fromMe||m.id?.fromMe||!privateChat(m.from)||!freshAfter(m.timestamp,cutoff))continue;
+      incoming(m,'consulta').catch(e=>console.error('Consulta interrompida:',e.message));
     }
-  }catch(e){diagnosis.pollError='Não foi possível verificar novas mensagens.'}
+    if(Date.now()-lastPollLog>60000){lastPollLog=Date.now();console.log('Verificação ativa; conversas recentes: '+recent.length+'; entradas aceitas: '+diagnosis.accepted+'; áudios enviados: '+diagnosis.sent)}
+  }catch(e){diagnosis.pollError='Não foi possível verificar novas mensagens.';if(Date.now()-lastPollLog>30000){lastPollLog=Date.now();console.warn('Falha na verificação de mensagens:',e.message)}}
   finally{polling=false}
 }
 setInterval(()=>{pollUnread()},12000).unref();
@@ -285,7 +302,14 @@ app.post('/api',async(req,res)=>{
     const cfg=configFrom(b.config||{},state.cfg);
     if(cfg.enabled&&status!=='ready')return res.status(409).json({error:'Conecte o WhatsApp primeiro.'});
     if(cfg.audio&&!validAudio(cfg.audio))return res.status(400).json({error:'Envie o áudio pelo painel e salve o ID gerado.'});
-    state.cfg=cfg;if(!cfg.enabled)for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();return res.json({config:cfg})
+    state.cfg=cfg;if(!cfg.enabled)for(const l of Object.values(state.leads))if(l.stage==='sending')l.stage='manual';save();console.log('Configuração salva; bot '+(cfg.enabled?'ativo':'pausado')+'; áudio '+(validAudio(cfg.audio)?'configurado':'ausente'));if(cfg.enabled)pollUnread();return res.json({config:cfg})
+  }
+  if(b.action==='rearm'&&typeof b.id==='string'&&Object.hasOwn(state.leads,b.id)){
+    const l=state.leads[b.id];
+    if(!['manual','cancelled'].includes(l.stage)||sending.has(b.id))return res.status(409).json({error:'Só é possível liberar contatos em atendimento manual ou cancelado, sem envio em andamento.'});
+    transition(b.id,'rearmed',{rearmedAt:Date.now(),notice:'Teste liberado: aguarde uma NOVA mensagem de entrada deste contato.'});
+    console.log('Novo teste liberado para um lead individual.');
+    return res.json({ok:true});
   }
   if(b.action==='lead'&&typeof b.id==='string'&&Object.hasOwn(state.leads,b.id)&&['paid','manual','cancelled','pending'].includes(b.stage)){
     if(b.stage==='paid'&&state.leads[b.id].stage!=='pending')return res.status(409).json({error:'Só confirme Pix pendentes.'});

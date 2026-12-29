@@ -2,7 +2,7 @@ import express from 'express';
 import multer from 'multer';
 import QRCode from 'qrcode';
 import wa from 'whatsapp-web.js';
-import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,unlinkSync,rmSync,readlinkSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync,renameSync,existsSync,unlinkSync,rmSync,readlinkSync,statSync} from 'node:fs';
 import path from 'node:path';
 import {hostname} from 'node:os';
 import {createHash,timingSafeEqual,randomUUID} from 'node:crypto';
@@ -10,6 +10,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {defaults,configFrom,next,normal,matchesTrigger,timestampSeconds,freshAfter,expand,delivered,waitForReceipt} from './lib/flow.mjs';
 import {memoryRatio,recoveryHistory,canRecover,MEMORY_HIGH} from './lib/health.mjs';
+import {AUDIO_UPLOAD_MAX,VIDEO_UPLOAD_MAX,VIDEO_SEND_MAX,VIDEO_DURATION_MAX,MP4_INPUT,videoArgs} from './lib/video.mjs';
 const {Client,LocalAuth,MessageMedia}=wa;
 const exec=promisify(execFile);
 const PASSWORD=process.env.ADMIN_PASSWORD||'';
@@ -401,18 +402,59 @@ app.post('/api/voice/send',voiceUpload.single('audio'),async(req,res)=>{
   }
 });
 
-const uploader=multer({dest:MEDIA,limits:{fileSize:20*1024*1024,files:1}});
-app.post('/api/upload',uploader.single('file'),async(req,res)=>{
-  const f=req.file;if(!f)return res.status(400).json({error:'Selecione arquivo.'});
-  const kind=f.mimetype.startsWith('audio/')?'audio':f.mimetype==='video/mp4'?'video':null;
-  const id=String(Date.now())+String(Math.floor(Math.random()*9000+1000));
-  const dest=id+(kind==='audio'?'.ogg':'.mp4');
-  try{
-    if(!kind)throw Error('Formato inválido');
-    if(kind==='audio'){await exec('ffmpeg',['-y','-i',f.path,'-vn','-c:a','libopus','-ac','1','-b:a','32k',path.join(MEDIA,dest)],{timeout:60000});unlinkSync(f.path)}
-    else renameSync(f.path,path.join(MEDIA,dest));
-    state.media[id]={kind,file:dest,name:String(f.originalname).slice(0,150)};save();res.json({media:{id}})
-  }catch(e){try{unlinkSync(f.path)}catch{}try{unlinkSync(path.join(MEDIA,dest))}catch{}res.status(400).json({error:'Não foi possível processar a mídia.'})}
+// Disk-based upload: RAM is not used to buffer a large source video.
+const uploader=multer({dest:MEDIA,limits:{fileSize:VIDEO_UPLOAD_MAX,files:1}});
+let uploadBusy=false;
+app.post('/api/upload',(req,res)=>{
+  if(uploadBusy)return res.status(409).json({error:'Já existe uma mídia em processamento. Aguarde.'});
+  uploadBusy=true;
+  uploader.single('file')(req,res,async(error)=>{
+    const f=req.file;
+    let destPath=null,reconnect=false,success=false;
+    try{
+      if(error)return res.status(400).json({error:error.code==='LIMIT_FILE_SIZE'?'Vídeo: limite de 100 MB. Áudio: 20 MB.':'Não foi possível carregar o arquivo.'});
+      if(!f)return res.status(400).json({error:'Selecione arquivo.'});
+      const kind=f.mimetype.startsWith('audio/')?'audio':f.mimetype==='video/mp4'?'video':null;
+      if(!kind)throw Error('Formato inválido. Use áudio ou vídeo MP4.');
+      if(kind==='audio'&&f.size>AUDIO_UPLOAD_MAX)throw Error('Áudio: limite de 20 MB.');
+      const id=String(Date.now())+String(Math.floor(Math.random()*9000+1000)),dest=id+(kind==='audio'?'.ogg':'.mp4');
+      destPath=path.join(MEDIA,dest);
+      let compressed=false;
+      if(kind==='audio'){
+        await exec('ffmpeg',['-nostdin','-y','-i',f.path,'-vn','-c:a','libopus','-ac','1','-b:a','32k',destPath],{timeout:60000});
+      }else{
+        const probe=await exec('ffprobe',['-v','error',...MP4_INPUT,'-show_entries','format=duration:stream=codec_type,codec_name','-of','json',f.path],{timeout:15000});
+        const info=JSON.parse(probe.stdout),duration=Number(info.format?.duration);
+        if(!Number.isFinite(duration)||duration<=0||duration>VIDEO_DURATION_MAX||!info.streams?.some(x=>x.codec_type==='video'))throw Error('Selecione um vídeo MP4 válido de até 10 minutos.');
+        const codecOk=info.streams.some(x=>x.codec_type==='video'&&x.codec_name==='h264')&&info.streams.filter(x=>x.codec_type==='audio').every(x=>x.codec_name==='aac');
+        if(f.size<=VIDEO_SEND_MAX&&codecOk)renameSync(f.path,destPath);
+        else{
+          if(state.cfg.enabled)throw Error('Pause o bot antes de comprimir um vídeo grande.');
+          if(['connecting','qr','stopping'].includes(status)||recovering)throw Error('Aguarde o término da conexão do WhatsApp e tente novamente.');
+          // Chromium nearly fills the current 1 GB allocation; release it during transcoding.
+          // Preserve its profile and reconnect automatically, without requesting a fresh QR.
+          if(client){reconnect=true;console.log('Liberando memória para compressão do vídeo; sessão preservada.');await disconnect(false,true)}
+          console.log('Comprimindo vídeo demonstrativo.');
+          await exec('ffmpeg',videoArgs(f.path,destPath,duration),{timeout:240000});
+          compressed=true;
+          if(statSync(destPath).size>VIDEO_SEND_MAX)throw Error('O vídeo ficou acima de 15 MB após compressão. Envie uma versão mais curta.');
+        }
+      }
+      const bytes=statSync(destPath).size;
+      state.media[id]={kind,file:dest,name:String(f.originalname).slice(0,150),bytes};save();success=true;
+      res.json({media:{id,bytes,originalBytes:f.size,compressed}});
+    }catch(e){
+      // Return actionable validation errors without exposing ffmpeg's command line or server paths.
+      const msg=/^(?:Formato inválido|Áudio:|Selecione um vídeo|Pause o bot|Aguarde o término|O vídeo ficou)/.test(e.message)?e.message:'Não foi possível processar a mídia. Use MP4 compatível, com até 10 minutos.';
+      if(!res.headersSent)res.status(400).json({error:msg});
+      console.warn('Upload de mídia não concluído.');
+    }finally{
+      if(f)try{unlinkSync(f.path)}catch{}
+      if(destPath&&!success)try{unlinkSync(destPath)}catch{}
+      uploadBusy=false;
+      if(reconnect&&status==='disconnected'&&!client)try{await connect();console.log('Reconectando WhatsApp após compressão.')}catch(e){console.warn('Reconexão precisa de atenção.')}
+    }
+  });
 });
 app.use(express.json({limit:'100kb'}));
 app.post('/api',async(req,res)=>{

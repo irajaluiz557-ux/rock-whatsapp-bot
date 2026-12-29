@@ -67,7 +67,19 @@ $('telegram-toggle').onchange=()=>{if(dirty){$('telegram-toggle').checked=snapsh
 $('test-telegram').onclick=async()=>{try{const r=await api({action:'testTelegram'});toast(r.ok?'Alerta de teste enviado.':'Telegram não configurado.')}catch(e){toast(e.message)}};
 async function allowNotifications(){if(!('Notification' in window)){toast('Este navegador não oferece alertas.');return}const result=await Notification.requestPermission();toast(result==='granted'?'Alertas ativados enquanto o painel estiver aberto.':'Permissão não concedida.')}
 $('enable-notify').onclick=allowNotifications;$('notify-settings').onclick=allowNotifications;
-all('[data-upload]').forEach(b=>b.onclick=async()=>{const k=b.dataset.upload,file=$(k+'-upload').files[0];if(!file){toast('Escolha um arquivo.');return}if(file.size>20*1024*1024){toast('Limite de 20 MB. Comprima o arquivo.');return}b.disabled=true;try{const fd=new FormData();fd.append('file',file);const r=await api(fd);$('flow-form').elements.namedItem(k).value=r.media.id;dirty=true;$('edit-status').textContent='Mídia carregada. Salve o fluxo.';toast('Mídia carregada no servidor.')}catch(e){toast(e.message)}finally{b.disabled=false}});
+all('[data-upload]').forEach(b=>b.onclick=async()=>{
+ const k=b.dataset.upload,file=$(k+'-upload').files[0];if(!file){toast('Escolha um arquivo.');return}
+ const max=k==='video'?100:20;if(file.size>max*1024*1024){toast('Limite de '+max+' MB para '+(k==='video'?'vídeo':'áudio')+'.');return}
+ b.disabled=true;const original=b.textContent;b.textContent='Enviando / processando…';
+ $('edit-status').textContent='Carregando mídia. Aguarde a conclusão.';
+ try{
+  const fd=new FormData();fd.append('file',file);const r=await api(fd);$('flow-form').elements.namedItem(k).value=r.media.id;
+  dirty=true;const size=r.media.bytes? ' ('+(r.media.bytes/1048576).toFixed(1).replace('.',',')+' MB)':'';
+  $('edit-status').textContent=(r.media.compressed?'Vídeo comprimido':'Mídia carregada')+size+'. Salve o fluxo.';
+  toast((r.media.compressed?'Vídeo comprimido com sucesso':'Mídia carregada')+size+'.');
+ }catch(e){$('edit-status').textContent='Falha ao carregar. Confira o aviso.';toast(e.message)}finally{b.disabled=false;b.textContent=original}
+});
+
 
 $('connect-wa').onclick=async()=>{try{await api({action:'connect'});await refresh();toast('Conexão iniciada. Aguarde o QR Code.')}catch(e){toast(e.message)}};
 $('disconnect-wa').onclick=async()=>{if(!confirm('Desconectar o WhatsApp e pausar o bot?'))return;try{await api({action:'disconnect'});await refresh();toast('WhatsApp desconectado. O bot foi pausado.')}catch(e){toast(e.message)}};

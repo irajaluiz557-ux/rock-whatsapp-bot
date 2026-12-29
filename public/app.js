@@ -1,7 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id), all=s=>[...document.querySelectorAll(s)];
 let backend='',password='', snapshot=null, dirty=false, timer=null, seenPending=new Set(), firstLoad=true;
-const fmt=new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}), stages={name:'Aguardando nome',intro:'Aguardando resposta',offer:'Oferta enviada',sending:'Enviando',pending:'Pix pendente',paid:'Confirmado',manual:'Atendimento manual',rearmed:'Aguardando novo teste',cancelled:'Cancelado'};
+const fmt=new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}), stages={name:'Aguardando nome',intro:'Aguardando resposta',offer:'Oferta enviada',confirm:'Aguardando autorização do Pix',sending:'Enviando / aguardando entrega',pending:'Pix pendente',paid:'Confirmado',manual:'Atendimento manual',rearmed:'Aguardando novo teste',cancelled:'Cancelado'};
 async function api(body){
   const opts={headers:{Authorization:'Bearer '+password},cache:'no-store'};
   if(body!==undefined){opts.method='POST';if(body instanceof FormData)opts.body=body;else{opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body)}}

@@ -16,13 +16,13 @@ Painel web roxo hospedado no Netlify, com servidor Node/Chromium persistente no 
 ## 2. Conectar / testar
 
 1. Na aba Integrações, clique Conectar / gerar QR Code. Aguarde e escaneie em WhatsApp → Aparelhos conectados → Conectar aparelho.
-2. Em Editar fluxo, envie o áudio autorizado (até 20 MB). A automação só envia esse áudio, e não exige chave Pix. O áudio é convertido em OGG/Opus, e o ID gerado fica no formulário. Salve.
+2. Em Editar fluxo, envie o áudio e o vídeo demonstrativo autorizados (até 20 MB cada), confira as mensagens e a chave Pix. A ativação exige as duas mídias. O áudio é convertido em OGG/Opus, e o ID gerado fica no formulário. Salve.
 3. Confira a frase de entrada: `Olá! Tenho interesse no pacote de +6.000 músicas de Rock por R$10. 🤘`.
 4. Clique Ativar bot. Envie a frase de outro número depois da conexão. Teste também uma mensagem comum: não deve disparar. A automação atende o texto, não confirma a origem no anúncio.
-5. Depois da única nota de voz, o lead fica Manual; prossiga no WhatsApp. Nenhuma mensagem de nome, demonstração, oferta ou pagamento é enviada automaticamente. Em falha ou reinício durante a preparação, o lead fica Manual sem nova tentativa automática.
+5. Após a confirmação de entrega do áudio, o bot pede o nome. Só um nome reconhecido libera vídeo e mensagens da oferta; só uma autorização afirmativa clara libera o Pix em mensagens separadas. Dúvidas, recusas, falhas de entrega ou respostas durante um envio interrompem o fluxo; assuma manualmente. Em reinício no meio de uma sequência, não há reenvio automático.
 6. Para concluir, confirme o Pix apenas após verificar o crédito na conta. O painel registra a venda, não entrega automaticamente.
 
-A tela de gravação é uma indicação visual enquanto o áudio pré-gravado está sendo preparado. O bot requer um áudio válido para ativar, sem alternativa textual. O modo QR pode deixar de funcionar se WhatsApp Web mudar. O bot não cria contatos na agenda do telefone.
+A tela de gravação é uma indicação visual enquanto o áudio pré-gravado está sendo preparado. O bot requer áudio e vídeo válidos para ativar. Para ambas as mídias, a próxima mensagem só é liberada após o recibo de entrega ao dispositivo (não apenas confirmação pelo servidor), com prazo máximo de 120 segundos; isso não significa que o cliente ouviu ou assistiu. O modo QR pode deixar de funcionar se WhatsApp Web mudar. O bot não cria contatos na agenda do telefone.
 
 ## 3. Notificações
 
